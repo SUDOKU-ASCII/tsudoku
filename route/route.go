@@ -39,14 +39,17 @@ const cdn = "https://cdn.jsdelivr.net/gh/"
 const Ads = cdn + "TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml"
 
 // Default is what pac mode sends direct when given no rules: the sites and
-// networks of mainland China.
+// networks of mainland China, by Loyalsoldier's lists. The sites are v2fly's
+// and the domains served by name servers in China (felixonmars'
+// dnsmasq-china-list); the networks are Loyalsoldier/geoip's.
 var Default = []string{
-	cdn + "MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.list",
-	cdn + "MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.list",
+	cdn + "Loyalsoldier/clash-rules@release/direct.txt",
+	cdn + "Loyalsoldier/clash-rules@release/cncidr.txt",
 }
 
-// mirrors serve what cdn.jsdelivr.net does, raced in this order; the first
-// ones also answer well from mainland China.
+// mirrors serve what cdn.jsdelivr.net does, raced in this order, then
+// raw.githubusercontent.com; the first ones also answer well from mainland
+// China.
 var mirrors = []string{"testingcf.jsdelivr.net", "gcore.jsdelivr.net", "cdn.jsdmirror.cn",
 	"jsd.onmicrosoft.cn", "cdn.jsdelivr.net"}
 
@@ -179,6 +182,7 @@ func fetch(url string, clients []*http.Client) ([]byte, error) {
 		for _, m := range mirrors {
 			urls = append(urls, "https://"+m+"/gh/"+path)
 		}
+		urls = append(urls, "https://raw.githubusercontent.com/"+strings.Replace(path, "@", "/", 1))
 	}
 	err := errors.New("route: no client")
 	for _, hc := range clients {
