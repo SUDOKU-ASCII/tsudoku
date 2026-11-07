@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 
+	"github.com/SUDOKU-ASCII/tsudoku/httpht"
 	"github.com/SUDOKU-ASCII/tsudoku/proxy"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
@@ -23,6 +24,8 @@ type config struct {
 	PrivateKey  string   `json:"private-key"`
 	PaddingRate float64  `json:"padding-rate"`
 	UDP         bool     `json:"udp"`        // native UDP; off: UDP over TCP
+	HTTPHT      bool     `json:"httpht"`     // server: also accept httpht; client: dial over it
+	URL         string   `json:"url"`        // client: httpht URL prefix, e.g. on a CDN
 	Users       []string `json:"users"`      // server: user credentials
 	Server      string   `json:"server"`     // client: server host:port
 	ServerKey   string   `json:"server-key"` // client: server public key
@@ -64,7 +67,16 @@ func run(cfg *config) error {
 		if err != nil {
 			return err
 		}
-		srv := proxy.NewServer(hs)
+		srv, tcp := proxy.NewServer(hs), net.Listener(ln)
+		if cfg.HTTPHT { // on the same port
+			pub, err := session.PublicKey(cfg.PrivateKey)
+			if err != nil {
+				return err
+			}
+			ht := httpht.NewServer(pub)
+			tcp = proxy.SplitHTTP(ln, ht)
+			go srv.Serve(ht)
+		}
 		if cfg.UDP { // on the same port
 			pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(ln.Addr().(*net.TCPAddr).AddrPort()))
 			if err != nil {
@@ -72,13 +84,19 @@ func run(cfg *config) error {
 			}
 			go func() { log.Fatal(srv.ServeUDP(pc)) }()
 		}
-		return srv.Serve(ln)
+		return srv.Serve(tcp)
 	}
 	hc, err := session.NewClient(cfg.ServerKey, cfg.PrivateKey, cfg.PaddingRate)
 	if err != nil {
 		return err
 	}
 	cl := proxy.NewClient(cfg.Server, hc, cfg.Conns)
+	if cfg.HTTPHT {
+		if cfg.URL == "" {
+			cfg.URL = "http://" + cfg.Server
+		}
+		cl.Dial = httpht.NewDialer(cfg.URL, cfg.ServerKey).Dial
+	}
 	if cfg.UDP {
 		cl.OpenUDP = cl.DialUDP
 	}

@@ -43,6 +43,15 @@ func Credential(priv string) (string, error) {
 	return b64.EncodeToString(append(u[:], k.PublicKey().Bytes()...)), nil
 }
 
+// PublicKey returns the encoded public key of an encoded private key.
+func PublicKey(priv string) (string, error) {
+	k, err := parsePrivate(priv)
+	if err != nil {
+		return "", err
+	}
+	return b64.EncodeToString(k.PublicKey().Bytes()), nil
+}
+
 func parsePrivate(s string) (*ecdh.PrivateKey, error) {
 	b, err := b64.DecodeString(s)
 	if err != nil || len(b) != 32 {

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SUDOKU-ASCII/tsudoku/httpht"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
 
@@ -22,10 +23,17 @@ func listen(t *testing.T) net.Listener {
 	return ln
 }
 
-// setup starts echo targets, a server on TCP and UDP, and two clients, one
-// carrying UDP over TCP and one natively; it returns the clients' proxy
-// addresses and the TCP and UDP echo addresses.
-func setup(t *testing.T) (proxy, native string, tcpEcho, udpEcho netip.AddrPort) {
+// env is a server on TCP, UDP and httpht, with echo targets and clients.
+type env struct {
+	proxy  string // client with UDP over TCP
+	native string // client with native UDP
+	web    string // client over httpht
+	server string
+
+	tcpEcho, udpEcho netip.AddrPort
+}
+
+func setup(t *testing.T) env {
 	echo := listen(t)
 	go func() {
 		for {
@@ -69,15 +77,21 @@ func setup(t *testing.T) (proxy, native string, tcpEcho, udpEcho netip.AddrPort)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { spc.Close() })
-	srv := NewServer(hs)
-	go srv.Serve(sln)
+	srv, ht := NewServer(hs), httpht.NewServer(spub)
+	go srv.Serve(SplitHTTP(sln, ht))
+	go srv.Serve(ht)
 	go srv.ServeUDP(spc)
-	go NewClient(sln.Addr().String(), hc, 2).Serve(cln)
-	nc := NewClient(sln.Addr().String(), hc, 2)
+	server := sln.Addr().String()
+	go NewClient(server, hc, 2).Serve(cln)
+	nc := NewClient(server, hc, 2)
 	nc.OpenUDP = nc.DialUDP
 	go nc.Serve(nln)
-	return cln.Addr().String(), nln.Addr().String(),
-		echo.Addr().(*net.TCPAddr).AddrPort(), uc.LocalAddr().(*net.UDPAddr).AddrPort()
+	wln := listen(t)
+	wc := NewClient(server, hc, 2)
+	wc.Dial = httpht.NewDialer("http://"+server+"/any/prefix", spub).Dial
+	go wc.Serve(wln)
+	return env{cln.Addr().String(), nln.Addr().String(), wln.Addr().String(), server,
+		echo.Addr().(*net.TCPAddr).AddrPort(), uc.LocalAddr().(*net.UDPAddr).AddrPort()}
 }
 
 func socksRequest(t *testing.T, proxy string, cmd byte, a addr) (net.Conn, netip.AddrPort) {
@@ -112,12 +126,23 @@ func echoed(t *testing.T, c net.Conn, r io.Reader, msg []byte) {
 }
 
 func TestProxy(t *testing.T) {
-	proxy, native, tcpEcho, udpEcho := setup(t)
+	e := setup(t)
+	proxy, tcpEcho, udpEcho := e.proxy, e.tcpEcho, e.udpEcho
 	msg := bytes.Repeat([]byte("tsudoku "), 100<<10)
 
 	t.Run("socks", func(t *testing.T) {
 		c, _ := socksRequest(t, proxy, 1, addr{ip: tcpEcho.Addr(), port: tcpEcho.Port()})
 		echoed(t, c, c, msg)
+	})
+
+	t.Run("httpht", func(t *testing.T) {
+		c, _ := socksRequest(t, e.web, 1, addr{ip: tcpEcho.Addr(), port: tcpEcho.Port()})
+		echoed(t, c, c, msg)
+		// Anything else the server answers as a plain web server would.
+		resp, err := http.Post("http://"+e.server+"/any/prefix/x", "text/plain", nil)
+		if err != nil || resp.StatusCode != http.StatusNotFound {
+			t.Fatal(err, resp)
+		}
 	})
 
 	t.Run("http", func(t *testing.T) {
@@ -136,7 +161,7 @@ func TestProxy(t *testing.T) {
 		echoed(t, c, r, msg)
 	})
 
-	for name, proxy := range map[string]string{"uot": proxy, "uou": native} {
+	for name, proxy := range map[string]string{"uot": proxy, "uou": e.native} {
 		t.Run(name, func(t *testing.T) {
 			_, bound := socksRequest(t, proxy, 3, addr{ip: netip.IPv4Unspecified()})
 			uc, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(bound))

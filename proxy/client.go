@@ -25,6 +25,8 @@ type Client struct {
 	slots  []slot
 	next   atomic.Uint32
 
+	// Dial connects to the server for a new session; by default over TCP.
+	Dial func() (net.Conn, error)
 	// OpenUDP opens a UDP association. By default it is a datagram stream
 	// on a session (UDP over TCP).
 	OpenUDP func() (Datagrams, error)
@@ -39,6 +41,7 @@ type slot struct {
 // streams over up to conns sessions, each dialed when first needed.
 func NewClient(server string, hs *session.Client, conns int) *Client {
 	c := &Client{server: server, hs: hs, slots: make([]slot, max(conns, 1))}
+	c.Dial = func() (net.Conn, error) { return net.DialTimeout("tcp", server, dialTimeout) }
 	c.OpenUDP = func() (Datagrams, error) { return c.open(mux.KindDatagram, nil) }
 	return c
 }
@@ -70,7 +73,7 @@ func (c *Client) session(sl *slot) (*mux.Session, error) {
 			return sl.sess, nil
 		}
 	}
-	conn, err := net.DialTimeout("tcp", c.server, dialTimeout)
+	conn, err := c.Dial()
 	if err != nil {
 		return nil, err
 	}
