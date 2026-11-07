@@ -1,6 +1,11 @@
-# tsudoku
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="tsudoku: every byte, a puzzle" width="100%">
+  </picture>
+</p>
 
-[中文](README.zh_CN.md)
+<p align="center"><a href="README.zh_CN.md">中文</a> · <a href="docs/protocol.md">Protocol</a></p>
 
 tsudoku is a proxy whose traffic is sudoku puzzles: every byte on the wire
 is a hint of a 4×4 sudoku, ASCII during the handshake and packed symbols
@@ -11,6 +16,88 @@ your choice. One port serves TCP, native UDP (QUIC inside sudoku
 datagrams) and httpht (sessions over HTTP requests, for CDNs).
 
 The protocol is specified in [docs/protocol.md](docs/protocol.md).
+
+## Features
+
+- Every byte on the wire is a hint of a 4×4 sudoku: printable ASCII during
+  the handshake, 10-bit symbols after it. Padding is inserted at random
+  positions; no field, length included, has a fixed value.
+- The handshake is X25519 in the manner of Noise: mutually authenticated,
+  forward secret, replay-protected (a 2-minute window and a replay cache)
+  and 0-RTT, the first request being sent with the hello. Fields and
+  lengths are masked.
+- The server does not answer a connection it cannot verify, nor one that
+  waits for the server to send first; it relays it to a configured fallback
+  service.
+- One port serves TCP; native UDP, as QUIC streams inside sudoku
+  datagrams; and httpht, which carries sessions in HTTP requests and can
+  pass through a CDN.
+- Tables are derived per session and per direction. The two directions
+  never use the same template, and the template changes every 16384
+  symbols.
+- tsumux multiplexes streams over one session. An idle session sends
+  nothing.
+- Users have one credential each, with an optional bandwidth limit and
+  monthly data quota. The server stores only credentials, which cannot be
+  used to act as a user.
+- The client routes in `pac`, `global` or `direct` mode, with the China
+  lists by default and DNS over HTTPS for direct traffic. Configurations
+  can be shared as links.
+- Pure Go, a single binary, two dependencies (quic-go and x/net).
+
+## How it works
+
+A 4×4 sudoku has four rows, four columns and four 2×2 boxes, each holding
+1, 2, 3 and 4 once. tsudoku rests on four facts about it, each one a
+computer checks in a moment.
+
+**1. There are 288 solved grids.** A byte has 256 values, so every byte
+can have a grid of its own, with 32 grids to spare. Which byte gets which
+grid is a table that each session draws from its keys.
+
+**2. Five hints pin a grid down; four never do.** A puzzle is a grid with
+most cells blank, and the cells left, the hints, are enough when the grid
+is the only solution. Four cells can show at most 4⁴ = 256 combinations,
+fewer than 288 grids, so whichever four cells you pick, some grids look
+alike through them (at best 148 can be told apart). Five can do it: of the
+4368 ways to pick 5 cells of 16, exactly 32, the *templates*, tell all 288
+grids apart. Each is 3 cells of one box and 2 on a diagonal of the
+opposite box, as in the logo:
+
+```
+     grid               template            on the wire
+
+  1 2 │ 3 4           1 2 │ · ·
+  3 4 │ 1 2           3 · │ · ·           1 2 3 4 1
+  ────┼────    ──►    ────┼────    ──►    5 hints of 2 bits:
+  2 1 │ 4 3           · · │ 4 ·           one 10-bit symbol
+  4 3 │ 2 1           · · │ · 1
+```
+
+**3. A byte costs 10 bits.** A hint is one of four values, 2 bits, so a
+byte becomes five hints, 10 bits: 1.25 times the data, four symbols packed
+in 5 bytes. The receiver looks the symbol up in a table rather than solve
+anything. No literal hints can cost less: the rules of sudoku rule out
+most combinations of values, and what they rule out is redundancy.
+
+**4. Three values in four are padding.** Of the 1024 values of 10
+bits, a template turns only 288 into grids, and only 256 into bytes. The
+other 768 mean nothing: padding is any of them, put anywhere, and the
+receiver skips it.
+
+**The handshake is text.** There each hint is a character,
+`0x40 | value<<4 | cell`: a letter or one of ``@[\]^_`{|}~``, padding being
+a space, a digit or other punctuation. A byte is four hints that occur
+together in its grid alone, so a hello reads as a line of jumbled text.
+
+**The keys pick the tables:** which grid each byte gets, which template
+each stretch of symbols uses. They change with every session and
+direction.
+
+**This is no cipher.** However secret, a table that swaps each byte for a
+grid is a substitution, and enough known plaintext gives it away. tsudoku
+makes traffic look like puzzles; secrecy is up to TLS to the target. See
+[Security](#security).
 
 ## Build
 
@@ -250,12 +337,18 @@ string.
 
 ## Logs
 
-Either end logs to standard error, a line an event, the subject first:
+Either end logs to standard error, a line an event, the subject first, set
+off by `›`:
 
 ```
-2026/11/07 15:04:05 INFO  server on [::]:443, tcp+udp, 2 users, fallback https://www.example.com
-2026/11/07 15:04:09 DEBUG 203.0.113.9:40112 alice: tcp example.com:443
+2026-11-07 15:04:05  INFO   server listening on [::]:443 · tcp+udp · 2 users · fallback https://www.example.com
+2026-11-07 15:04:09  DEBUG  alice › 203.0.113.9:40112 · tcp example.com:443
+2026-11-07 15:04:09  DEBUG  127.0.0.1:53122 › tcp github.com:443 → proxy
 ```
+
+On a terminal the time is dimmed, the level colored, the subject bold and
+the route colored by where it goes, unless `NO_COLOR` is set; to a file or
+journald the lines are plain.
 
 | `log` | adds |
 |---|---|
