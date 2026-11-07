@@ -71,7 +71,7 @@ func (st *Stream) wait(c chan struct{}, d *deadline) error {
 	case <-d.wait():
 		return os.ErrDeadlineExceeded
 	case <-st.sess.done:
-		return st.sess.loadErr()
+		return st.sess.Err()
 	}
 }
 

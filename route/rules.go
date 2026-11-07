@@ -96,6 +96,11 @@ func parse(text string) *list {
 	return l
 }
 
+// size is the number of rules, networks counted once merged.
+func (l *list) size() int {
+	return len(l.domains.keys) + len(l.keywords) + len(l.lo4) + len(l.v6)
+}
+
 // match reports whether a target, by address if ip is valid, or else by
 // name, whose hashes are names(host), is on the list.
 func (l *list) match(host string, names []uint64, ip netip.Addr) bool {

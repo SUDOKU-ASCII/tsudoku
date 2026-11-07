@@ -49,6 +49,7 @@ credential:  …   用户凭据填入服务端的 users
 | `udp` | `true` | 在同一端口提供原生 UDP |
 | `httpht` | `false` | 在同一端口提供 httpht |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
+| `log` | `info` | `error`、`warn`、`info` 或 `debug`，见日志 |
 
 ### 用户
 
@@ -112,6 +113,7 @@ fallback，如同反向代理。
 | `rules` | 中国大陆列表 | 见分流 |
 | `dns` | 见 DNS | DNS over HTTPS 服务器 |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
+| `log` | `info` | `error`、`warn`、`info` 或 `debug`，见日志 |
 
 ### httpht 与 CDN
 
@@ -218,6 +220,26 @@ tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=false#name
 ./tsudoku link -c client.json     # 打印客户端的链接
 ./tsudoku -link 'tsudoku://…'     # 运行链接对应的客户端
 ```
+
+## 日志
+
+两端都把日志写到标准错误，一个事件一行，主语在前：
+
+```
+2026/11/07 15:04:05 INFO  server on [::]:443, tcp+udp, 2 users, fallback https://www.example.com
+2026/11/07 15:04:09 DEBUG 203.0.113.9:40112 alice: tcp example.com:443
+```
+
+| `log` | 新增 |
+|---|---|
+| `error` | 需要运维处理的问题，如用量无法保存 |
+| `warn` | 服务端连不上，或不接受客户端的密钥；列表下载失败 |
+| `info` | 启动、列表加载、服务端恢复连通、用户流量用尽、新的一月 |
+| `debug` | 每个会话、每个连接及其分流结果，以及每个转给 fallback 的失败握手 |
+
+默认 `info` 只记录低频事件。客户端在服务端开始失败时记一次、恢复时记
+一次，而不是每次尝试都记。低于所设级别的日志只花一次比较：关闭 `debug`
+时，每个连接不多分配任何内存。
 
 ## 安全
 

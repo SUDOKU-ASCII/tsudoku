@@ -20,6 +20,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/SUDOKU-ASCII/tsudoku/internal/logs"
 	"github.com/SUDOKU-ASCII/tsudoku/mux"
 	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
@@ -120,11 +121,18 @@ func (s *Server) ServeUDP(pc *net.UDPConn) error {
 			continue
 		}
 		go func() {
+			var who string // for the log; "" costs nothing to log
+			if logs.Debug.On() {
+				who = qc.RemoteAddr().String() + " " + p.user.String()
+				logs.Debug.Printf("%s: session over udp", who)
+			}
 			for {
 				st, err := qc.AcceptStream(context.Background())
 				if err != nil {
+					logs.Debug.Printf("%s: session ends: %v", who, err)
 					return
 				}
+				logs.Debug.Printf("%s: udp", who)
 				d := newStreamDatagrams(st, nil)
 				d.user = p.user
 				go ServeDatagrams(d)
@@ -161,6 +169,16 @@ func (c *Client) quicConn() (*quicConn, error) {
 	if qc := c.quic; qc != nil && qc.Context().Err() == nil {
 		return qc, nil
 	}
+	qc, err := c.dialQUIC()
+	c.reached(wayUDP, err)
+	if err == nil {
+		c.quic = qc
+		logs.Debug.Printf("server %s: native UDP session", c.server)
+	}
+	return qc, err
+}
+
+func (c *Client) dialQUIC() (*quicConn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
 	a, err := parseHostPort(c.server)
@@ -187,7 +205,6 @@ func (c *Client) quicConn() (*quicConn, error) {
 	}
 	qc := &quicConn{Conn: conn}
 	go qc.keepalive(tr, l)
-	c.quic = qc
 	return qc, nil
 }
 

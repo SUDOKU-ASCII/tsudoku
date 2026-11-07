@@ -69,7 +69,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.fallback.ServeHTTP(w, r)
 		return
 	}
-	c := s.conn(t.sid, t.seq == 0 || t.kind == kindPush && t.seq < window)
+	c := s.conn(t.sid, t.seq == 0 || t.kind == kindPush && t.seq < window, r.RemoteAddr)
 	if c == nil {
 		http.NotFound(w, r)
 		return
@@ -93,8 +93,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // conn returns the connection sid names, starting it if it is new and
 // the request may be among the first to arrive: the first pull, or any
-// push within the window, as pushes race each other.
-func (s *Server) conn(sid [16]byte, first bool) *serverConn {
+// push within the window, as pushes race each other. A new connection is
+// from remote, the address of the request that starts it.
+func (s *Server) conn(sid [16]byte, first bool, remote string) *serverConn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c := s.conns[sid]; c != nil || !first {
@@ -103,6 +104,7 @@ func (s *Server) conn(sid [16]byte, first bool) *serverConn {
 	c := &serverConn{
 		s:        s,
 		sid:      sid,
+		remote:   addr(remote),
 		early:    make(map[uint32][]byte),
 		readable: make(chan struct{}, 1),
 		drained:  make(chan struct{}, 1),
@@ -122,8 +124,9 @@ func (s *Server) conn(sid [16]byte, first bool) *serverConn {
 
 // serverConn is the server end of one carried connection.
 type serverConn struct {
-	s   *Server
-	sid [16]byte
+	s      *Server
+	sid    [16]byte
+	remote addr
 
 	mu     sync.Mutex
 	up     []byte            // upstream bytes in order, not yet read
@@ -292,7 +295,7 @@ func (c *serverConn) Close() error {
 }
 
 func (c *serverConn) LocalAddr() net.Addr                { return addr("httpht") }
-func (c *serverConn) RemoteAddr() net.Addr               { return addr("httpht") }
+func (c *serverConn) RemoteAddr() net.Addr               { return c.remote }
 func (c *serverConn) SetDeadline(t time.Time) error      { return nil }
 func (c *serverConn) SetReadDeadline(t time.Time) error  { return nil }
 func (c *serverConn) SetWriteDeadline(t time.Time) error { return nil }

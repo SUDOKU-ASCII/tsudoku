@@ -52,6 +52,7 @@ credential:  …   the user's goes into the server's users
 | `udp` | `true` | serve native UDP on the same port |
 | `httpht` | `false` | serve httpht on the same port |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
+| `log` | `info` | `error`, `warn`, `info` or `debug`, see Logs |
 
 ### Users
 
@@ -121,6 +122,7 @@ one, as by a reverse proxy.
 | `rules` | China lists | see Routing |
 | `dns` | see DNS | DNS over HTTPS servers |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
+| `log` | `info` | `error`, `warn`, `info` or `debug`, see Logs |
 
 ### httpht and CDNs
 
@@ -245,6 +247,27 @@ string.
 ./tsudoku link -c client.json     # print a client's link
 ./tsudoku -link 'tsudoku://…'     # run the client of a link
 ```
+
+## Logs
+
+Either end logs to standard error, a line an event, the subject first:
+
+```
+2026/11/07 15:04:05 INFO  server on [::]:443, tcp+udp, 2 users, fallback https://www.example.com
+2026/11/07 15:04:09 DEBUG 203.0.113.9:40112 alice: tcp example.com:443
+```
+
+| `log` | adds |
+|---|---|
+| `error` | what the operator has to mend, such as usage that cannot be saved |
+| `warn` | the server unreachable, or not taking the client's keys; a list that fails to download |
+| `info` | start, lists loaded, the server reached again, users out of data, a new month |
+| `debug` | every session, connection and its route, and every handshake that fails, to the fallback |
+
+The default, `info`, writes only what happens rarely. A client logs once
+when the server starts to fail and once when it works again, not every
+attempt. Below the level, a line costs a comparison: `debug` off, a
+connection allocates nothing more.
 
 ## Security
 

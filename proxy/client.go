@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/SUDOKU-ASCII/tsudoku/doh"
+	"github.com/SUDOKU-ASCII/tsudoku/internal/logs"
 	"github.com/SUDOKU-ASCII/tsudoku/mux"
 	"github.com/SUDOKU-ASCII/tsudoku/route"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
@@ -28,7 +30,8 @@ type Client struct {
 	slots  []slot
 	next   atomic.Uint32
 	quicMu sync.Mutex
-	quic   *quicConn // native UDP
+	quic   *quicConn      // native UDP
+	down   [2]atomic.Bool // the last session, or native UDP, failed to start
 
 	// Router routes targets; nil sends all through the server.
 	Router *route.Router
@@ -88,6 +91,30 @@ func (c *Client) session(sl *slot) (*mux.Session, error) {
 			return sl.sess, nil
 		}
 	}
+	sc, err := c.dial()
+	if err != nil {
+		c.reached(waySession, err)
+		return nil, err
+	}
+	sc.OnHello = func(err error) {
+		if err != nil {
+			err = fmt.Errorf("no server hello: %w; are the keys right, and the user neither blocked nor out of data?", err)
+		}
+		c.reached(waySession, err)
+	}
+	sess := mux.Client(sc)
+	if logs.Debug.On() {
+		logs.Debug.Printf("server %s: session", c.server)
+		go func() {
+			<-sess.Done()
+			logs.Debug.Printf("server %s: session ends: %v", c.server, sess.Err())
+		}()
+	}
+	sl.sess = sess
+	return sess, nil
+}
+
+func (c *Client) dial() (*session.Conn, error) {
 	conn, err := c.Dial()
 	if err != nil {
 		return nil, err
@@ -95,10 +122,29 @@ func (c *Client) session(sl *slot) (*mux.Session, error) {
 	sc, err := c.hs.Handshake(conn)
 	if err != nil {
 		conn.Close()
-		return nil, err
 	}
-	sl.sess = mux.Client(sc)
-	return sl.sess, nil
+	return sc, err
+}
+
+// Ways to the server, whose failures are logged apart.
+const (
+	waySession = iota
+	wayUDP
+)
+
+// reached logs when a way to the server starts to fail, and when it works
+// again, rather than every attempt. A session works once the server hello
+// verifies: a server that does not take the client's hello passes it to
+// its fallback, whose answer fails to verify.
+func (c *Client) reached(way int, err error) {
+	name := [...]string{"session", "native UDP"}[way]
+	if err != nil {
+		if !c.down[way].Swap(true) {
+			logs.Warn.Printf("server %s: %s: %v", c.server, name, err)
+		}
+	} else if c.down[way].Load() && c.down[way].Swap(false) {
+		logs.Info.Printf("server %s: %s up again", c.server, name)
+	}
 }
 
 // Serve accepts proxy requests on ln until ln fails.
@@ -145,18 +191,24 @@ var (
 	errReject  = errors.New("proxy: rejected by rule")
 )
 
-// connect reaches a as routed: on a stream through the server, directly,
-// or not at all.
-func (c *Client) connect(a addr) (net.Conn, error) {
-	switch c.Router.Match(a.host, a.ip) {
+// connect reaches a, for the application at from, as routed: on a stream
+// through the server, directly, or not at all.
+func (c *Client) connect(from net.Addr, a addr) (conn net.Conn, err error) {
+	act := c.Router.Match(a.host, a.ip)
+	switch act {
 	case route.Reject:
-		return nil, errReject
+		err = errReject
 	case route.Direct:
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-		defer cancel()
-		return c.DNS.Dial(ctx, "tcp", a.String())
+		conn, err = c.DNS.Dial(ctx, "tcp", a.String())
+		cancel()
+	default:
+		conn, err = c.open(mux.KindStream, appendAddr(nil, a))
 	}
-	return c.open(mux.KindStream, appendAddr(nil, a))
+	if logs.Debug.On() {
+		logs.Debug.Printf("%v: tcp %v → %v%s", from, a, act, failure(err))
+	}
+	return conn, err
 }
 
 // DialProxy connects to address through the server, as an http.Transport
@@ -200,7 +252,7 @@ func (c *Client) socks(conn net.Conn, r *bufio.Reader) (net.Conn, error) {
 	}
 	switch req[1] {
 	case 1: // CONNECT
-		up, err := c.connect(a)
+		up, err := c.connect(conn.RemoteAddr(), a)
 		if err != nil {
 			code := byte(1)
 			if err == errReject {
@@ -298,6 +350,9 @@ func (c *Client) associate(conn net.Conn, r io.Reader) error {
 				} else {
 					ways[act], err = c.OpenUDP()
 				}
+				if logs.Debug.On() {
+					logs.Debug.Printf("%v: udp %v → %v%s", from, a, act, failure(err))
+				}
 				if err != nil {
 					continue
 				}
@@ -338,7 +393,7 @@ func (c *Client) http(conn net.Conn, r *bufio.Reader) (net.Conn, error) {
 		io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\n\r\n")
 		return nil, err
 	}
-	up, err := c.connect(a)
+	up, err := c.connect(conn.RemoteAddr(), a)
 	if err == errReject {
 		io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\n\r\n")
 		return nil, err

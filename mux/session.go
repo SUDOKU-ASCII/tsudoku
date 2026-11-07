@@ -129,7 +129,8 @@ func (s *Session) fail(err error) {
 	s.conn.Close()
 }
 
-func (s *Session) loadErr() error {
+// Err returns why the session ended, nil while it has not.
+func (s *Session) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.err

@@ -15,6 +15,12 @@ const writeChunk = 32 << 10
 // the packed codec. Read and Write may run concurrently with each other.
 type Conn struct {
 	net.Conn
+	// OnHello, if set before the first Read on a client's Conn, is called
+	// with the outcome of verifying the server hello, which the first Read
+	// awaits: an error if the server did not answer as one that took the
+	// client's hello.
+	OnHello func(error)
+
 	enc *sudoku.PackedEncoder
 	dec *sudoku.PackedDecoder
 
@@ -55,6 +61,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 	if c.hello != nil {
 		err := c.hello()
 		c.hello = nil
+		if c.OnHello != nil {
+			c.OnHello(err)
+		}
 		if err != nil {
 			return 0, err
 		}

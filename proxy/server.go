@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/SUDOKU-ASCII/tsudoku/internal/logs"
 	"github.com/SUDOKU-ASCII/tsudoku/mux"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 	"github.com/SUDOKU-ASCII/tsudoku/users"
@@ -60,6 +61,11 @@ func (s *Server) serveConn(c net.Conn) {
 		u, err = s.Users.Admit(uid)
 	}
 	if err != nil {
+		if u != nil { // known, but blocked or out of data
+			logs.Debug.Printf("%v %v: fallback: %v", c.RemoteAddr(), u, err)
+		} else {
+			logs.Debug.Printf("%v: fallback: %v", c.RemoteAddr(), err)
+		}
 		if s.web != nil && isHTTP(p.sent) {
 			c.SetReadDeadline(time.Time{})
 			s.web <- &replayed{c, io.MultiReader(bytes.NewReader(p.sent), c)}
@@ -71,18 +77,25 @@ func (s *Server) serveConn(c net.Conn) {
 	p.Conn = u.Wire(c, len(p.sent))
 	p.pass()
 	sess := mux.Server(u.Throttle(sc))
+	var who string // for the log; "" costs nothing to log
+	if logs.Debug.On() {
+		who = c.RemoteAddr().String() + " " + u.String()
+		logs.Debug.Printf("%s: session over %s", who, c.RemoteAddr().Network())
+	}
 	for {
 		st, err := sess.Accept()
 		if err != nil {
+			logs.Debug.Printf("%s: session ends: %v", who, err)
 			return
 		}
-		go s.serveStream(st)
+		go s.serveStream(st, who)
 	}
 }
 
-func (s *Server) serveStream(st *mux.Stream) {
+func (s *Server) serveStream(st *mux.Stream, who string) {
 	switch st.Kind() {
 	case mux.KindDatagram:
+		logs.Debug.Printf("%s: udp", who)
 		ServeDatagrams(st)
 		return
 	case mux.KindStream:
@@ -96,11 +109,23 @@ func (s *Server) serveStream(st *mux.Stream) {
 		return
 	}
 	c, err := s.dialer.Dial("tcp", a.String())
+	if logs.Debug.On() {
+		logs.Debug.Printf("%s: tcp %v%s", who, a, failure(err))
+	}
 	if err != nil {
 		st.Close()
 		return
 	}
 	relay(st, c)
+}
+
+// failure is ": err" for the log, "" for no error, or a rejection, which
+// the action tells.
+func failure(err error) string {
+	if err == nil || err == errReject {
+		return ""
+	}
+	return ": " + err.Error()
 }
 
 // Datagrams is one UDP association, carried by a mux datagram stream or a

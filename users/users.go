@@ -9,13 +9,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"net"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/SUDOKU-ASCII/tsudoku/internal/logs"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
 
@@ -29,7 +29,7 @@ type Config struct {
 }
 
 // ErrDenied is the error of a user who is blocked or has used up the quota.
-var ErrDenied = errors.New("users: denied")
+var ErrDenied = errors.New("users: blocked or out of data")
 
 // Users is a server's users. A nil *Users admits every user unlimited.
 type Users struct {
@@ -83,7 +83,7 @@ func New(cfgs []Config) (*Users, error) {
 // Credentials returns the users' credentials, for session.NewServer.
 func (us *Users) Credentials() []string { return us.creds }
 
-// Admit returns the user of uid, or ErrDenied if the user is unknown,
+// Admit returns the user of uid, and ErrDenied if the user is unknown,
 // blocked or out of data.
 func (us *Users) Admit(uid session.UID) (*User, error) {
 	if us == nil {
@@ -91,9 +91,17 @@ func (us *Users) Admit(uid session.UID) (*User, error) {
 	}
 	u := us.byUID[uid]
 	if u == nil || u.blocked || u.limit > 0 && u.used.Load() >= u.limit {
-		return nil, ErrDenied
+		return u, ErrDenied
 	}
 	return u, nil
+}
+
+// String returns the user's alias, "-" for no user.
+func (u *User) String() string {
+	if u == nil {
+		return "-"
+	}
+	return u.alias
 }
 
 // Count charges n wire bytes and reports whether the quota is used up,
@@ -107,7 +115,7 @@ func (u *User) Count(n int) (over bool) {
 		return false
 	}
 	if t-uint64(n) < u.limit {
-		log.Printf("user %s: data used up, sessions end", u.alias)
+		logs.Info.Printf("user %s: data used up, sessions end", u.alias)
 	}
 	return true
 }
@@ -273,7 +281,7 @@ func (us *Users) save() {
 		for _, u := range us.all {
 			u.used.Store(0)
 		}
-		log.Printf("month %s: data usage starts over", m)
+		logs.Info.Printf("users: %s: data usage starts over", m)
 	}
 	t := us.total()
 	if t == us.saved {
@@ -292,7 +300,7 @@ func (us *Users) save() {
 		err = os.Rename(tmp, us.path)
 	}
 	if err != nil {
-		log.Printf("usage: %v", err)
+		logs.Error.Printf("users: %v", err)
 		return
 	}
 	us.saved = t

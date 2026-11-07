@@ -15,7 +15,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/SUDOKU-ASCII/tsudoku/doh"
 	"github.com/SUDOKU-ASCII/tsudoku/httpht"
+	"github.com/SUDOKU-ASCII/tsudoku/internal/logs"
 	"github.com/SUDOKU-ASCII/tsudoku/proxy"
 	"github.com/SUDOKU-ASCII/tsudoku/route"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
@@ -41,6 +41,7 @@ type config struct {
 	PaddingRate float64 `json:"padding-rate,omitempty"`
 	UDP         bool    `json:"udp"`              // native UDP; off: UDP over TCP
 	HTTPHT      bool    `json:"httpht,omitempty"` // server: also accept httpht; client: connect over it
+	Log         string  `json:"log,omitempty"`    // error, warn, info or debug; absent: info
 
 	Users    []users.Config `json:"users,omitempty"`    // server
 	Fallback string         `json:"fallback,omitempty"` // server: host:port or http(s) URL for probes
@@ -89,7 +90,12 @@ func main() {
 	if err == nil {
 		err = run(&cfg, *path)
 	}
-	log.Fatal(err)
+	fatal(err)
+}
+
+func fatal(err error) {
+	logs.Error.Printf("%v", err)
+	os.Exit(1)
 }
 
 func load(path string) (config, error) {
@@ -161,6 +167,9 @@ func (cfg *config) link() (string, error) {
 // run runs cfg, read from path for a server, which keeps its users' data
 // usage next to it: server.json in server.usage.json.
 func run(cfg *config, path string) error {
+	if err := logs.Set(cfg.Log); err != nil {
+		return err
+	}
 	if cfg.PaddingRate < 0 || cfg.PaddingRate > 1 {
 		return fmt.Errorf("padding-rate %v is outside [0, 1]", cfg.PaddingRate)
 	}
@@ -217,9 +226,16 @@ func run(cfg *config, path string) error {
 		if err != nil {
 			return err
 		}
-		go func() { log.Fatal(srv.ServeUDP(pc)) }()
+		go func() { fatal(srv.ServeUDP(pc)) }()
 	}
-	log.Printf("server on %s, %d users, fallback %s", ln.Addr(), len(cfg.Users), cfg.Fallback)
+	over := "tcp"
+	if cfg.UDP {
+		over += "+udp"
+	}
+	if cfg.HTTPHT {
+		over += "+httpht"
+	}
+	logs.Info.Printf("server on %s, %s, %d users, fallback %s", ln.Addr(), over, len(cfg.Users), cfg.Fallback)
 	return srv.Serve(ln)
 }
 
@@ -273,10 +289,15 @@ func client(cfg *config) error {
 			TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: time.Minute}}
 	}
 	rt.Start(transport(dns.Dial), transport(cl.DialProxy))
-	mode := cfg.Mode
+	mode, over := cfg.Mode, "tcp+udp"
 	if mode == "" {
 		mode = "pac"
 	}
-	log.Printf("client on %s, server %s, %s mode", ln.Addr(), cfg.Server, mode)
+	if cfg.HTTPHT {
+		over = cfg.URL
+	} else if !cfg.UDP {
+		over = "tcp"
+	}
+	logs.Info.Printf("client on %s, server %s over %s, %s mode", ln.Addr(), cfg.Server, over, mode)
 	return cl.Serve(ln)
 }
