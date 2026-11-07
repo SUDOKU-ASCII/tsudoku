@@ -1,38 +1,57 @@
 // Command tsudoku runs a tsudoku client or server.
 //
-//	tsudoku keygen        print a new key pair and its credential
-//	tsudoku -c FILE       run with the JSON configuration in FILE
+//	tsudoku keygen          print a new key pair and its credential
+//	tsudoku -c FILE         run with the JSON configuration in FILE
+//	tsudoku -link LINK      run the client of a tsudoku:// link
+//	tsudoku link -c FILE    print the link of a client configuration
+//
+// See README.md for the configuration.
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"time"
 
+	"github.com/SUDOKU-ASCII/tsudoku/doh"
 	"github.com/SUDOKU-ASCII/tsudoku/httpht"
 	"github.com/SUDOKU-ASCII/tsudoku/proxy"
+	"github.com/SUDOKU-ASCII/tsudoku/route"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
 
-// config is the configuration file. A server sets users; a client sets
-// server and server-key.
+// config is the configuration of either end: a client has a server-key.
 type config struct {
-	Listen      string   `json:"listen"`
-	PrivateKey  string   `json:"private-key"`
-	PaddingRate float64  `json:"padding-rate"`
-	UDP         bool     `json:"udp"`        // native UDP; off: UDP over TCP
-	HTTPHT      bool     `json:"httpht"`     // server: also accept httpht; client: dial over it
-	URL         string   `json:"url"`        // client: httpht URL prefix, e.g. on a CDN
-	Users       []string `json:"users"`      // server: user credentials
-	Fallback    string   `json:"fallback"`   // server: host:port or http(s) URL for probes
-	Server      string   `json:"server"`     // client: server host:port
-	ServerKey   string   `json:"server-key"` // client: server public key
-	Conns       int      `json:"conns"`      // client: sessions in the pool
+	Listen      string  `json:"listen,omitempty"`
+	PrivateKey  string  `json:"private-key,omitempty"`
+	PaddingRate float64 `json:"padding-rate,omitempty"`
+	UDP         bool    `json:"udp"`              // native UDP; off: UDP over TCP
+	HTTPHT      bool    `json:"httpht,omitempty"` // server: also accept httpht; client: connect over it
+
+	Users    []string `json:"users,omitempty"`    // server: user credentials
+	Fallback string   `json:"fallback,omitempty"` // server: host:port or http(s) URL for probes
+
+	Server    string   `json:"server,omitempty"`     // client: server host:port, or where to reach url
+	ServerKey string   `json:"server-key,omitempty"` // client: server public key
+	URL       string   `json:"url,omitempty"`        // client: httpht URL prefix; implies httpht
+	Conns     int      `json:"conns,omitempty"`      // client: sessions in the pool
+	Mode      string   `json:"mode,omitempty"`       // client: pac, global or direct
+	Rules     []string `json:"rules,omitempty"`      // client: lists and rules; absent: route.Default
+	DNS       []string `json:"dns,omitempty"`        // client: DoH servers; absent: doh.Servers
 }
+
+func defaults() config { return config{UDP: true, Conns: 2} }
+
+const clientListen = "127.0.0.1:1080"
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "keygen" {
@@ -41,74 +60,200 @@ func main() {
 		fmt.Printf("private-key: %s\npublic-key:  %s\ncredential:  %s\n", priv, pub, cred)
 		return
 	}
+	export := len(os.Args) > 1 && os.Args[1] == "link"
+	if export {
+		os.Args = os.Args[1:]
+	}
 	path := flag.String("c", "config.json", "configuration file")
+	link := flag.String("link", "", "tsudoku:// link of a client to run")
 	flag.Parse()
-	b, err := os.ReadFile(*path)
+	var cfg config
+	var err error
+	if *link != "" {
+		cfg, err = parseLink(*link)
+	} else {
+		cfg, err = load(*path)
+	}
+	if err == nil && export {
+		var s string
+		if s, err = cfg.link(); err == nil {
+			fmt.Println(s)
+			return
+		}
+	}
+	if err == nil {
+		err = run(&cfg)
+	}
+	log.Fatal(err)
+}
+
+func load(path string) (config, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
-		log.Fatal(err)
+		return config{}, err
 	}
-	cfg := config{UDP: true, Conns: 2}
-	if err := json.Unmarshal(b, &cfg); err != nil {
-		log.Fatal(err)
+	return decode(b)
+}
+
+func decode(b []byte) (config, error) {
+	cfg := defaults()
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	return cfg, d.Decode(&cfg)
+}
+
+// A link is a client configuration as a URL: the server key and private
+// key as user and password, the server as host, every other field that
+// differs from its default as a query parameter of the same name, a JSON
+// value, or for strings also the bare string:
+//
+//	tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?padding-rate=0.1&udp=false#name
+func parseLink(s string) (config, error) {
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "tsudoku" || u.User == nil {
+		return config{}, errors.New("link: not tsudoku://SERVER-KEY:PRIVATE-KEY@HOST:PORT")
 	}
-	if err := run(&cfg); err != nil {
-		log.Fatal(err)
+	priv, _ := u.User.Password()
+	m := map[string]json.RawMessage{}
+	for k, v := range u.Query() {
+		raw := []byte(v[0])
+		if !json.Valid(raw) {
+			raw, _ = json.Marshal(v[0])
+		}
+		m[k] = raw
 	}
+	m["server"], _ = json.Marshal(u.Host)
+	m["server-key"], _ = json.Marshal(u.User.Username())
+	m["private-key"], _ = json.Marshal(priv)
+	b, _ := json.Marshal(m)
+	return decode(b)
+}
+
+func (cfg *config) link() (string, error) {
+	if cfg.ServerKey == "" {
+		return "", errors.New("link: not a client configuration")
+	}
+	var m, def map[string]json.RawMessage
+	b, _ := json.Marshal(cfg)
+	json.Unmarshal(b, &m)
+	b, _ = json.Marshal(defaults())
+	json.Unmarshal(b, &def)
+	q := url.Values{}
+	for k, v := range m {
+		if k == "server" || k == "server-key" || k == "private-key" || bytes.Equal(v, def[k]) {
+			continue
+		}
+		var s string
+		if json.Unmarshal(v, &s) != nil || json.Valid([]byte(s)) {
+			s = string(v)
+		}
+		q.Set(k, s)
+	}
+	u := url.URL{Scheme: "tsudoku", User: url.UserPassword(cfg.ServerKey, cfg.PrivateKey), Host: cfg.Server, RawQuery: q.Encode()}
+	return u.String(), nil
 }
 
 func run(cfg *config) error {
 	if cfg.PaddingRate < 0 || cfg.PaddingRate > 1 {
 		return fmt.Errorf("padding-rate %v is outside [0, 1]", cfg.PaddingRate)
 	}
+	if cfg.ServerKey != "" {
+		return client(cfg)
+	}
+	if cfg.Fallback == "" {
+		return errors.New("fallback: required: the service, host:port or http(s) URL, that probes are relayed to")
+	}
+	hs, err := session.NewServer(cfg.PrivateKey, cfg.Users, cfg.PaddingRate)
+	if err != nil {
+		return err
+	}
+	fb, err := proxy.ParseFallback(cfg.Fallback)
+	if err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
 	}
-	if cfg.Server == "" {
-		hs, err := session.NewServer(cfg.PrivateKey, cfg.Users, cfg.PaddingRate)
+	var ht *httpht.Server
+	var web http.Handler
+	if cfg.HTTPHT { // on the same port
+		pub, err := session.PublicKey(cfg.PrivateKey)
 		if err != nil {
 			return err
 		}
-		fb, err := proxy.ParseFallback(cfg.Fallback)
+		ht = httpht.NewServer(pub, fb.Handler())
+		web = ht
+	}
+	srv := proxy.NewServer(hs, fb, web)
+	if ht != nil {
+		go srv.Serve(ht)
+	}
+	if cfg.UDP { // on the same port
+		pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(ln.Addr().(*net.TCPAddr).AddrPort()))
 		if err != nil {
 			return err
 		}
-		var ht *httpht.Server
-		var web http.Handler
-		if cfg.HTTPHT { // on the same port
-			pub, err := session.PublicKey(cfg.PrivateKey)
-			if err != nil {
-				return err
-			}
-			ht = httpht.NewServer(pub, fb.Handler())
-			web = ht
+		go func() { log.Fatal(srv.ServeUDP(pc)) }()
+	}
+	log.Printf("server on %s, %d users, fallback %s", ln.Addr(), len(cfg.Users), cfg.Fallback)
+	return srv.Serve(ln)
+}
+
+func client(cfg *config) error {
+	if cfg.URL != "" {
+		cfg.HTTPHT = true
+	}
+	if cfg.HTTPHT && cfg.URL == "" {
+		cfg.URL = "http://" + cfg.Server
+	}
+	if cfg.Server == "" && cfg.URL != "" {
+		u, err := url.Parse(cfg.URL)
+		if err != nil {
+			return err
 		}
-		srv := proxy.NewServer(hs, fb, web)
-		if ht != nil {
-			go srv.Serve(ht)
+		port := u.Port()
+		if port == "" {
+			port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
 		}
-		if cfg.UDP { // on the same port
-			pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(ln.Addr().(*net.TCPAddr).AddrPort()))
-			if err != nil {
-				return err
-			}
-			go func() { log.Fatal(srv.ServeUDP(pc)) }()
-		}
-		return srv.Serve(ln)
+		cfg.Server = net.JoinHostPort(u.Hostname(), port)
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = clientListen
 	}
 	hc, err := session.NewClient(cfg.ServerKey, cfg.PrivateKey, cfg.PaddingRate)
 	if err != nil {
 		return err
 	}
-	cl := proxy.NewClient(cfg.Server, hc, cfg.Conns)
-	if cfg.HTTPHT {
-		if cfg.URL == "" {
-			cfg.URL = "http://" + cfg.Server
-		}
-		cl.Dial = httpht.NewDialer(cfg.URL, cfg.ServerKey).Dial
+	rt, err := route.New(cfg.Mode, cfg.Rules)
+	if err != nil {
+		return err
 	}
-	if cfg.UDP {
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	dns := doh.New(cfg.DNS)
+	cl := proxy.NewClient(cfg.Server, hc, cfg.Conns)
+	cl.Router, cl.DNS = rt, dns
+	if cfg.HTTPHT {
+		// UDP goes over the session too, as UDP over TCP.
+		cl.Dial = httpht.NewDialer(cfg.URL, cfg.ServerKey, func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dns.Dial(ctx, network, cfg.Server)
+		}).Dial
+	} else if cfg.UDP {
 		cl.OpenUDP = cl.DialUDP
 	}
+	// Lists are fetched directly, and if that fails, through the server.
+	transport := func(dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
+		return &http.Client{Transport: &http.Transport{DialContext: dial, ForceAttemptHTTP2: true,
+			TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: time.Minute}}
+	}
+	rt.Start(transport(dns.Dial), transport(cl.DialProxy))
+	mode := cfg.Mode
+	if mode == "" {
+		mode = "pac"
+	}
+	log.Printf("client on %s, server %s, %s mode", ln.Addr(), cfg.Server, mode)
 	return cl.Serve(ln)
 }

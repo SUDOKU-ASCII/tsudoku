@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/SUDOKU-ASCII/tsudoku/httpht"
+	"github.com/SUDOKU-ASCII/tsudoku/route"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
 
@@ -29,6 +30,7 @@ type env struct {
 	proxy  string // client with UDP over TCP
 	native string // client with native UDP
 	web    string // client over httpht
+	direct string // client in direct mode, rejecting blocked.example
 	server string
 
 	tcpEcho, udpEcho netip.AddrPort
@@ -99,9 +101,15 @@ func setup(t *testing.T) env {
 	go nc.Serve(nln)
 	wln := listen(t)
 	wc := NewClient(server, hc, 2)
-	wc.Dial = httpht.NewDialer("http://"+server+"/any/prefix", spub).Dial
+	wc.Dial = httpht.NewDialer("http://"+server+"/any/prefix", spub, nil).Dial
 	go wc.Serve(wln)
-	return env{cln.Addr().String(), nln.Addr().String(), wln.Addr().String(), server,
+	dln := listen(t)
+	dc := NewClient("127.0.0.1:1", hc, 1) // never used
+	if dc.Router, err = route.New("direct", []string{"!DOMAIN,blocked.example", "_DOMAIN,ignored.example"}); err != nil {
+		t.Fatal(err)
+	}
+	go dc.Serve(dln)
+	return env{cln.Addr().String(), nln.Addr().String(), wln.Addr().String(), dln.Addr().String(), server,
 		echo.Addr().(*net.TCPAddr).AddrPort(), uc.LocalAddr().(*net.UDPAddr).AddrPort()}
 }
 
@@ -151,6 +159,22 @@ func TestProxy(t *testing.T) {
 		echoed(t, c, c, msg)
 	})
 
+	t.Run("route", func(t *testing.T) {
+		c, _ := socksRequest(t, e.direct, 1, addr{ip: tcpEcho.Addr(), port: tcpEcho.Port()})
+		echoed(t, c, c, msg)
+		c, err := net.Dial("tcp", e.direct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		c.Write(appendAddr([]byte{5, 1, 0, 5, 1, 0}, addr{host: "blocked.example", port: 80}))
+		b := make([]byte, 2+3+7)
+		if _, err := io.ReadFull(c, b); err != nil || b[3] != 2 {
+			t.Fatalf("reject: %v %x", err, b)
+		}
+	})
+
 	t.Run("fallback", func(t *testing.T) {
 		// Other HTTP requests are served by the fallback, per request.
 		resp, err := http.Post("http://"+e.server+"/any/prefix/x", "text/plain", nil)
@@ -195,7 +219,7 @@ func TestProxy(t *testing.T) {
 		echoed(t, c, r, msg)
 	})
 
-	for name, proxy := range map[string]string{"uot": proxy, "uou": e.native} {
+	for name, proxy := range map[string]string{"uot": proxy, "uou": e.native, "direct": e.direct} {
 		t.Run(name, func(t *testing.T) {
 			_, bound := socksRequest(t, proxy, 3, addr{ip: netip.IPv4Unspecified()})
 			uc, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(bound))
@@ -215,5 +239,43 @@ func TestProxy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A probe that waits for the server to speak first, as an SMTP client
+// does, soon hears the fallback's greeting.
+func TestFallbackFirst(t *testing.T) {
+	banner := listen(t)
+	go func() {
+		for {
+			c, err := banner.Accept()
+			if err != nil {
+				return
+			}
+			io.WriteString(c, "220 mail.example ESMTP\r\n")
+			c.Close()
+		}
+	}()
+	spriv, _ := session.GenerateKey()
+	hs, err := session.NewServer(spriv, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := ParseFallback(banner.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := listen(t)
+	go NewServer(hs, fb, nil).Serve(ln)
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	start := time.Now()
+	c.SetDeadline(start.Add(5 * time.Second))
+	b, err := io.ReadAll(c)
+	if string(b) != "220 mail.example ESMTP\r\n" || time.Since(start) > probeFirst+time.Second {
+		t.Fatalf("%q %v after %v", b, err, time.Since(start))
 	}
 }

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -11,14 +12,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SUDOKU-ASCII/tsudoku/doh"
 	"github.com/SUDOKU-ASCII/tsudoku/mux"
+	"github.com/SUDOKU-ASCII/tsudoku/route"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
 
 const negotiateTimeout = 30 * time.Second
 
 // Client serves SOCKS5 and HTTP proxy requests on one listener and carries
-// them to the server over a small pool of sessions.
+// them to the server over a small pool of sessions, or as routed, directly.
 type Client struct {
 	server string
 	hs     *session.Client
@@ -27,10 +30,16 @@ type Client struct {
 	quicMu sync.Mutex
 	quic   *quicConn // native UDP
 
+	// Router routes targets; nil sends all through the server.
+	Router *route.Router
+	// DNS resolves the server and the targets routed direct; nil leaves
+	// them to the system. Targets sent through the server go by name, for
+	// the server to resolve.
+	DNS *doh.Resolver
 	// Dial connects to the server for a new session; by default over TCP.
 	Dial func() (net.Conn, error)
-	// OpenUDP opens a UDP association. By default it is a datagram stream
-	// on a session (UDP over TCP).
+	// OpenUDP opens a UDP association through the server. By default it is
+	// a datagram stream on a session (UDP over TCP).
 	OpenUDP func() (Datagrams, error)
 }
 
@@ -43,7 +52,11 @@ type slot struct {
 // streams over up to conns sessions, each dialed when first needed.
 func NewClient(server string, hs *session.Client, conns int) *Client {
 	c := &Client{server: server, hs: hs, slots: make([]slot, max(conns, 1))}
-	c.Dial = func() (net.Conn, error) { return net.DialTimeout("tcp", server, dialTimeout) }
+	c.Dial = func() (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		defer cancel()
+		return c.DNS.Dial(ctx, "tcp", server)
+	}
 	c.OpenUDP = func() (Datagrams, error) { return c.open(mux.KindDatagram, nil) }
 	return c
 }
@@ -103,35 +116,62 @@ func (c *Client) serveConn(conn net.Conn) {
 	conn.SetDeadline(time.Now().Add(negotiateTimeout))
 	r := bufio.NewReader(conn)
 	b, err := r.Peek(1)
-	var st *mux.Stream
+	var up net.Conn
 	if err == nil {
 		if b[0] == 5 {
-			st, err = c.socks(conn, r)
+			up, err = c.socks(conn, r)
 		} else {
-			st, err = c.http(conn, r)
+			up, err = c.http(conn, r)
 		}
 	}
-	if err != nil || st == nil {
+	if err != nil || up == nil {
 		conn.Close()
 		return
 	}
 	conn.SetDeadline(time.Time{})
 	if n := r.Buffered(); n > 0 { // read along with the request
 		b, _ := r.Peek(n)
-		if _, err := st.Write(b); err != nil {
-			st.Close()
+		if _, err := up.Write(b); err != nil {
+			up.Close()
 			conn.Close()
 			return
 		}
 	}
-	relay(conn, st)
+	relay(conn, up)
 }
 
-var errCommand = errors.New("proxy: unsupported command")
+var (
+	errCommand = errors.New("proxy: unsupported command")
+	errReject  = errors.New("proxy: rejected by rule")
+)
+
+// connect reaches a as routed: on a stream through the server, directly,
+// or not at all.
+func (c *Client) connect(a addr) (net.Conn, error) {
+	switch c.Router.Match(a.host, a.ip) {
+	case route.Reject:
+		return nil, errReject
+	case route.Direct:
+		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		defer cancel()
+		return c.DNS.Dial(ctx, "tcp", a.String())
+	}
+	return c.open(mux.KindStream, appendAddr(nil, a))
+}
+
+// DialProxy connects to address through the server, as an http.Transport
+// dials.
+func (c *Client) DialProxy(_ context.Context, _, address string) (net.Conn, error) {
+	a, err := parseHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	return c.open(mux.KindStream, appendAddr(nil, a))
+}
 
 // socks negotiates SOCKS5 without authentication. CONNECT returns the
-// stream; UDP ASSOCIATE runs the association and returns no stream.
-func (c *Client) socks(conn net.Conn, r *bufio.Reader) (*mux.Stream, error) {
+// connection upstream; UDP ASSOCIATE runs the association and returns none.
+func (c *Client) socks(conn net.Conn, r *bufio.Reader) (net.Conn, error) {
 	h, err := r.Peek(2) // version, method count, methods
 	if err != nil {
 		return nil, err
@@ -154,20 +194,24 @@ func (c *Client) socks(conn net.Conn, r *bufio.Reader) (*mux.Stream, error) {
 	if _, err := io.ReadFull(r, req); err != nil {
 		return nil, err
 	}
-	a := req[3:]
-	if _, _, err := parseAddr(a); err != nil {
+	a, _, err := parseAddr(req[3:])
+	if err != nil {
 		return nil, err
 	}
 	switch req[1] {
 	case 1: // CONNECT
-		st, err := c.open(mux.KindStream, a)
+		up, err := c.connect(a)
 		if err != nil {
-			socksReply(conn, 1, netip.AddrPort{})
+			code := byte(1)
+			if err == errReject {
+				code = 2 // not allowed by ruleset
+			}
+			socksReply(conn, code, netip.AddrPort{})
 			return nil, err
 		}
-		// Reply at once rather than after the server dials: the first
-		// request bytes then travel with the open frame.
-		return st, socksReply(conn, 0, netip.AddrPort{})
+		// Through the server, reply at once rather than after it dials:
+		// the first request bytes then travel with the open frame.
+		return up, socksReply(conn, 0, netip.AddrPort{})
 	case 3: // UDP ASSOCIATE
 		return nil, c.associate(conn, r)
 	}
@@ -184,8 +228,9 @@ func socksReply(conn net.Conn, code byte, bound netip.AddrPort) error {
 	return err
 }
 
-// associate relays UDP between the application and the server for as long
-// as the SOCKS connection stays open.
+// associate relays UDP between the application and, as each datagram is
+// routed, the server or the targets, for as long as the SOCKS connection
+// stays open. Either way is opened when first needed.
 func (c *Client) associate(conn net.Conn, r io.Reader) error {
 	local := conn.LocalAddr().(*net.TCPAddr)
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: local.IP, Zone: local.Zone})
@@ -194,12 +239,6 @@ func (c *Client) associate(conn net.Conn, r io.Reader) error {
 		return err
 	}
 	defer pc.Close()
-	d, err := c.OpenUDP()
-	if err != nil {
-		socksReply(conn, 1, netip.AddrPort{})
-		return err
-	}
-	defer d.Close()
 	if err := socksReply(conn, 0, pc.LocalAddr().(*net.UDPAddr).AddrPort()); err != nil {
 		return err
 	}
@@ -207,28 +246,8 @@ func (c *Client) associate(conn net.Conn, r io.Reader) error {
 
 	peer := conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
 	var app atomic.Pointer[netip.AddrPort] // where replies go
-	go func() {
-		defer d.Close()
-		var buf [3 + mux.MaxDatagram]byte
-		for {
-			n, from, err := pc.ReadFromUDPAddrPort(buf[:])
-			if err != nil {
-				return
-			}
-			// Only the SOCKS client may use the association; fragments
-			// are not supported.
-			if from.Addr().Unmap() != peer || n < 3 || buf[2] != 0 {
-				continue
-			}
-			if p := app.Load(); p == nil || *p != from {
-				f := from
-				app.Store(&f)
-			}
-			d.WriteDatagram(buf[3:n])
-		}
-	}()
-	go func() {
-		defer pc.Close()
+	back := func(d Datagrams) {
+		defer conn.Close() // the way failed: so did the association
 		var buf [3 + mux.MaxDatagram]byte
 		for {
 			p, err := d.ReadDatagram()
@@ -240,13 +259,72 @@ func (c *Client) associate(conn net.Conn, r io.Reader) error {
 				pc.WriteToUDPAddrPort(buf[:3+n], *to)
 			}
 		}
+	}
+	go func() {
+		var ways [route.Direct + 1]Datagrams
+		defer func() {
+			for _, d := range ways {
+				if d != nil {
+					d.Close()
+				}
+			}
+		}()
+		var buf [3 + mux.MaxDatagram]byte
+		for {
+			n, from, err := pc.ReadFromUDPAddrPort(buf[:])
+			if err != nil {
+				return
+			}
+			// Only the SOCKS client may use the association; fragments
+			// are not supported.
+			if from.Addr().Unmap() != peer || n < 3 || buf[2] != 0 {
+				continue
+			}
+			a, _, err := parseAddr(buf[3:n])
+			if err != nil {
+				continue
+			}
+			if p := app.Load(); p == nil || *p != from {
+				f := from
+				app.Store(&f)
+			}
+			act := c.Router.Match(a.host, a.ip)
+			if act == route.Reject {
+				continue
+			}
+			if ways[act] == nil {
+				if act == route.Direct {
+					ways[act], err = c.direct()
+				} else {
+					ways[act], err = c.OpenUDP()
+				}
+				if err != nil {
+					continue
+				}
+				go back(ways[act])
+			}
+			ways[act].WriteDatagram(buf[3:n])
+		}
 	}()
 	io.Copy(io.Discard, r)
 	return nil
 }
 
+// direct opens an association of the client's own, resolving with DNS.
+func (c *Client) direct() (Datagrams, error) {
+	return listenDatagrams(func(host string) (netip.Addr, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		defer cancel()
+		ips, err := c.DNS.Lookup(ctx, host)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		return ips[0], nil
+	})
+}
+
 // http serves HTTP CONNECT and plain proxy requests.
-func (c *Client) http(conn net.Conn, r *bufio.Reader) (*mux.Stream, error) {
+func (c *Client) http(conn net.Conn, r *bufio.Reader) (net.Conn, error) {
 	req, err := http.ReadRequest(r)
 	if err != nil {
 		return nil, err
@@ -260,7 +338,11 @@ func (c *Client) http(conn net.Conn, r *bufio.Reader) (*mux.Stream, error) {
 		io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\n\r\n")
 		return nil, err
 	}
-	st, err := c.open(mux.KindStream, appendAddr(nil, a))
+	up, err := c.connect(a)
+	if err == errReject {
+		io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\n\r\n")
+		return nil, err
+	}
 	if err != nil {
 		io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		return nil, err
@@ -273,11 +355,11 @@ func (c *Client) http(conn net.Conn, r *bufio.Reader) (*mux.Stream, error) {
 		req.Header.Del("Proxy-Connection")
 		req.Header.Del("Proxy-Authorization")
 		req.Close = true
-		err = req.Write(st)
+		err = req.Write(up)
 	}
 	if err != nil {
-		st.Close()
+		up.Close()
 		return nil, err
 	}
-	return st, nil
+	return up, nil
 }

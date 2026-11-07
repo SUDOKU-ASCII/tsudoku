@@ -26,9 +26,16 @@ type Dialer struct {
 
 // NewDialer takes the URL prefix and the server public key; its
 // connections share one HTTP client, and over HTTP/2 one TCP connection.
-func NewDialer(url, serverKey string) *Dialer {
+// An https URL means TLS, with the URL's host as SNI and Host. If dial is
+// not nil, it connects instead of a plain dial to the URL's host: to a
+// CDN's address of choice, say.
+func NewDialer(url, serverKey string, dial func(ctx context.Context, network, addr string) (net.Conn, error)) *Dialer {
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
 	t.MaxIdleConnsPerHost = 2*pushers + 2
+	if dial != nil {
+		t.DialContext = dial
+	}
 	return &Dialer{url: strings.TrimRight(url, "/") + "/", key: deriveKey(serverKey), hc: &http.Client{Transport: t}}
 }
 

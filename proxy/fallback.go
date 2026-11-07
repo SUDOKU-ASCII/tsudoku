@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bytes"
-	"crypto/tls"
 	"errors"
 	"io"
 	"log"
@@ -19,53 +18,60 @@ import (
 // handshake fails at the first byte outside the ASCII alphabet, which
 // takes TLS at its first byte and HTTP at the end of its request line;
 // otherwise once the hello fails to verify, the sender pauses for
-// probeIdle, probeMax passes or maxProbe bytes arrive.
+// probeIdle, probeMax passes or maxProbe bytes arrive. A client sends its
+// hello at once, so one that sends nothing for probeFirst is a probe
+// waiting for the server to speak first, as for SMTP: the fallback speaks.
 const (
-	probeIdle = 3 * time.Second
-	probeMax  = 30 * time.Second
-	maxProbe  = 16 << 10
+	probeFirst = time.Second
+	probeIdle  = 3 * time.Second
+	probeMax   = 30 * time.Second
+	maxProbe   = 16 << 10
 )
 
-var errProbe = errors.New("proxy: handshake too long")
+var (
+	errProbe    = errors.New("proxy: handshake too long")
+	errFallback = errors.New("proxy: fallback must be host:port or an http(s) URL")
+)
 
-// Fallback is a TCP address, relayed raw, or an http:// or https:// URL.
+// Fallback is a TCP service that failed connections are relayed to, raw,
+// so that a probe meets nothing but the service: a web site, or a port
+// forward or another proxy.
 type Fallback struct {
-	addr string      // host:port to dial
-	tls  *tls.Config // https: wraps probes that do not speak TLS
-	url  *url.URL    // target of HTTP requests that arrive as httpht's
+	addr string   // host:port to dial
+	url  *url.URL // target of HTTP requests that arrive as httpht's
 }
 
-// ParseFallback parses a fallback; the empty string means none: failed
-// connections are closed.
+// ParseFallback parses host:port or an http(s) URL, which only adds the
+// default port. Requests that reach httpht's web server go to the URL,
+// https if the port is 443.
 func ParseFallback(s string) (*Fallback, error) {
-	if s == "" {
-		return nil, nil
-	}
 	if !strings.Contains(s, "://") {
-		if _, _, err := net.SplitHostPort(s); err != nil {
-			return nil, err
+		host, port, err := net.SplitHostPort(s)
+		if err != nil || host == "" {
+			return nil, errFallback
 		}
-		return &Fallback{addr: s, url: &url.URL{Scheme: "http", Host: s}}, nil
+		u := &url.URL{Scheme: "http", Host: s}
+		switch port {
+		case "443":
+			u.Scheme = "https"
+			fallthrough
+		case "80":
+			u.Host = strings.TrimSuffix(s, ":"+port) // as browsers send Host
+		}
+		return &Fallback{addr: s, url: u}, nil
 	}
 	u, err := url.Parse(s)
-	if err != nil {
-		return nil, err
+	if err != nil || u.Hostname() == "" {
+		return nil, errFallback
 	}
-	f := &Fallback{addr: u.Host, url: u}
-	switch u.Scheme {
-	case "http":
-		if u.Port() == "" {
-			f.addr = net.JoinHostPort(u.Hostname(), "80")
-		}
-	case "https":
-		if u.Port() == "" {
-			f.addr = net.JoinHostPort(u.Hostname(), "443")
-		}
-		f.tls = &tls.Config{ServerName: u.Hostname(), NextProtos: []string{"http/1.1"}}
-	default:
-		return nil, errors.New("proxy: fallback must be host:port or an http(s) URL")
+	port := map[string]string{"http": "80", "https": "443"}[u.Scheme]
+	if port == "" {
+		return nil, errFallback
 	}
-	return f, nil
+	if u.Port() != "" {
+		port = u.Port()
+	}
+	return &Fallback{addr: net.JoinHostPort(u.Hostname(), port), url: u}, nil
 }
 
 // Handler returns a reverse proxy to the fallback, for HTTP requests that
@@ -90,9 +96,6 @@ func (f *Fallback) serve(c net.Conn, sent []byte, d *net.Dialer) {
 	if err != nil {
 		c.Close()
 		return
-	}
-	if f.tls != nil && len(sent) > 0 && sent[0] != 0x16 { // not a TLS record
-		t = tls.Client(t, f.tls)
 	}
 	c.SetReadDeadline(time.Time{})
 	if _, err := t.Write(sent); err != nil {
@@ -121,6 +124,9 @@ func (p *probe) Read(b []byte) (int, error) {
 		return 0, errProbe
 	}
 	t := time.Now().Add(probeIdle)
+	if len(p.sent) == 0 {
+		t = p.start.Add(probeFirst)
+	}
 	if end := p.start.Add(probeMax); end.Before(t) {
 		t = end
 	}

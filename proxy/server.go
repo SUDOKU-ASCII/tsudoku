@@ -101,52 +101,80 @@ type Datagrams interface {
 	Close() error
 }
 
-// ServeDatagrams relays an association through one unconnected UDP socket,
-// so any host may answer (full cone). Replies carry their source address.
+// ServeDatagrams relays an association through a socket of its own.
 func ServeDatagrams(d Datagrams) {
 	defer d.Close()
-	pc, err := net.ListenUDP("udp", nil)
+	u, err := listenDatagrams(resolve)
 	if err != nil {
 		return
 	}
-	defer pc.Close()
+	defer u.Close()
 	go func() {
 		defer d.Close()
-		// A read that fills the buffer may be truncated, but it also makes
-		// the datagram too large for WriteDatagram, which drops it.
-		var buf [maxAddr + mux.MaxDatagram]byte
-		for {
-			n, from, err := pc.ReadFromUDPAddrPort(buf[maxAddr:])
-			if err != nil {
-				return
-			}
-			h := appendAddr(buf[:0], addr{ip: from.Addr().Unmap(), port: from.Port()})
-			msg := buf[maxAddr-len(h) : maxAddr+n]
-			copy(msg, h)
-			d.WriteDatagram(msg)
-		}
+		pass(d, u)
 	}()
-	names := make(map[string]netip.Addr) // resolved once per association
+	pass(u, d)
+}
+
+// pass writes to dst what src reads until src fails.
+func pass(dst, src Datagrams) {
 	for {
-		p, err := d.ReadDatagram()
+		p, err := src.ReadDatagram()
 		if err != nil {
 			return
 		}
-		a, data, err := parseAddr(p)
-		if err != nil {
-			continue
-		}
-		ip, ok := a.ip, a.ip.IsValid()
-		if !ok {
-			if ip, ok = names[a.host]; !ok {
-				if ip, err = resolve(a.host); err != nil {
-					continue
-				}
-				names[a.host] = ip
-			}
-		}
-		pc.WriteToUDPAddrPort(data, netip.AddrPortFrom(ip, a.port))
+		dst.WriteDatagram(p)
 	}
+}
+
+// sockDatagrams is an association on an unconnected UDP socket, so any host
+// may answer (full cone): written datagrams go to their address, replies
+// read carry their source address.
+type sockDatagrams struct {
+	*net.UDPConn
+	resolve func(string) (netip.Addr, error)
+	names   map[string]netip.Addr // resolved once per association
+	// A read that fills the buffer may be truncated, but it also makes the
+	// datagram too large for WriteDatagram, which drops it.
+	buf [maxAddr + mux.MaxDatagram]byte
+}
+
+func listenDatagrams(resolve func(string) (netip.Addr, error)) (*sockDatagrams, error) {
+	pc, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return nil, err
+	}
+	return &sockDatagrams{UDPConn: pc, resolve: resolve, names: make(map[string]netip.Addr)}, nil
+}
+
+func (u *sockDatagrams) ReadDatagram() ([]byte, error) {
+	n, from, err := u.ReadFromUDPAddrPort(u.buf[maxAddr:])
+	if err != nil {
+		return nil, err
+	}
+	h := appendAddr(u.buf[:0], addr{ip: from.Addr().Unmap(), port: from.Port()})
+	msg := u.buf[maxAddr-len(h) : maxAddr+n]
+	copy(msg, h)
+	return msg, nil
+}
+
+// WriteDatagram drops what it cannot send, as UDP does.
+func (u *sockDatagrams) WriteDatagram(p []byte) error {
+	a, data, err := parseAddr(p)
+	if err != nil {
+		return nil
+	}
+	ip, ok := a.ip, a.ip.IsValid()
+	if !ok {
+		if ip, ok = u.names[a.host]; !ok {
+			if ip, err = u.resolve(a.host); err != nil {
+				return nil
+			}
+			u.names[a.host] = ip
+		}
+	}
+	u.WriteToUDPAddrPort(data, netip.AddrPortFrom(ip, a.port))
+	return nil
 }
 
 func resolve(host string) (netip.Addr, error) {

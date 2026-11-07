@@ -13,6 +13,7 @@ import (
 	"math/big"
 	mrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -152,13 +153,24 @@ func (c *Client) quicConn() (*quicConn, error) {
 	if qc := c.quic; qc != nil && qc.Context().Err() == nil {
 		return qc, nil
 	}
-	l, err := dialLink(c.hs, c.server)
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	defer cancel()
+	a, err := parseHostPort(c.server)
+	if err != nil {
+		return nil, err
+	}
+	if !a.ip.IsValid() {
+		ips, err := c.DNS.Lookup(ctx, a.host)
+		if err != nil {
+			return nil, err
+		}
+		a.ip = ips[0]
+	}
+	l, err := dialLink(c.hs, netip.AddrPortFrom(a.ip, a.port))
 	if err != nil {
 		return nil, err
 	}
 	tr := &quic.Transport{Conn: l}
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-	defer cancel()
 	conn, err := tr.Dial(ctx, l.server, l.tlsConfig(), quicConfig)
 	if err != nil {
 		tr.Close()

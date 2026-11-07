@@ -137,11 +137,8 @@ type udpLink struct {
 	ready  atomic.Bool // the server hello arrived
 }
 
-func dialLink(hs *session.Client, server string) (*udpLink, error) {
-	ra, err := net.ResolveUDPAddr("udp", server)
-	if err != nil {
-		return nil, err
-	}
+func dialLink(hs *session.Client, server netip.AddrPort) (*udpLink, error) {
+	ra := net.UDPAddrFromAddrPort(server)
 	conn, err := net.DialUDP("udp", nil, ra)
 	if err != nil {
 		return nil, err
