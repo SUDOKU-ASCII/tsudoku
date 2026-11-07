@@ -149,8 +149,11 @@ well. The CDN must stream responses rather than buffer them.
 
 Whatever the mode, ads and trackers are rejected
 ([AWAvenue](https://github.com/TG-Twilight/AWAvenue-Ads-Rule)), and
-private addresses and `localhost` are reached directly. In `global` and
-`direct` mode, only `!` rules are kept.
+local targets are reached directly: loopback, private (such as
+`192.168.0.0/16`), link-local and shared (`100.64.0.0/10`, as Tailscale
+uses) addresses, and names of no dot or under `.local`, `.localhost`,
+`.lan`, `.internal` or `.home.arpa`. In `global` and `direct` mode, only
+`!` rules are kept.
 
 Each entry of `rules` is a rule list URL or a single rule, with a prefix
 for what it does:

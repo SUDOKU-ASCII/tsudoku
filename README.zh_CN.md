@@ -137,7 +137,9 @@ fallback，如同反向代理。
 - `direct`：全部直连。
 
 无论何种模式，广告与跟踪一律拒绝（[秋风广告规则](https://github.com/TG-Twilight/AWAvenue-Ads-Rule)），
-私有地址与 `localhost` 一律直连。`global` 与 `direct` 模式只保留 `!` 规则。
+本地目标一律直连：环回、私有（如 `192.168.0.0/16`）、链路本地与共享地址
+（`100.64.0.0/10`，Tailscale 所用），以及不含点或以 `.local`、`.localhost`、
+`.lan`、`.internal`、`.home.arpa` 结尾的域名。`global` 与 `direct` 模式只保留 `!` 规则。
 
 `rules` 的每一项是规则列表 URL 或单条规则，前缀表示动作：
 

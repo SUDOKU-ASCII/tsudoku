@@ -126,24 +126,49 @@ func New(mode string, rules []string) (*Router, error) {
 }
 
 // Match routes a target given by name or, if ip is valid, by address.
+// Local targets are reached directly: loopback, private, link-local and
+// shared (CGNAT, as Tailscale uses) addresses, and names of no dot or
+// under a local suffix.
 func (rt *Router) Match(host string, ip netip.Addr) Action {
 	if rt == nil {
 		return Proxy
 	}
+	var buf [8]uint64
+	var hs []uint64
 	if ip.IsValid() {
 		ip = ip.Unmap()
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || shared.Contains(ip) {
 			return Direct
 		}
-	} else if host = strings.ToLower(strings.TrimSuffix(host, ".")); host == "localhost" {
-		return Direct
+	} else {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		if local(host) {
+			return Direct
+		}
+		hs = names(host, buf[:0])
 	}
 	for _, r := range rt.rules {
-		if l := r.list.Load(); l != nil && l.match(host, ip) {
+		if l := r.list.Load(); l != nil && l.match(host, hs, ip) {
 			return r.act
 		}
 	}
 	return rt.other
+}
+
+var shared = netip.MustParsePrefix("100.64.0.0/10")
+
+// local reports whether host is a name of no dot, or under a local
+// suffix: mDNS's, RFC 6761's and 8375's, ICANN's for private use, or the
+// one home routers commonly use.
+func local(host string) bool {
+	i := strings.LastIndexByte(host, '.')
+	switch host[i+1:] {
+	case "local", "localhost", "internal", "lan":
+		return true
+	case "arpa":
+		return strings.HasSuffix(host, ".home.arpa")
+	}
+	return i < 0
 }
 
 // Start loads the lists from the cache, then downloads them in the
