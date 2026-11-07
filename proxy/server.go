@@ -11,12 +11,17 @@ import (
 
 	"github.com/SUDOKU-ASCII/tsudoku/mux"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
+	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
 
 const dialTimeout = 10 * time.Second
 
 // Server accepts sessions and connects their streams to the targets.
 type Server struct {
+	// Users limits the users; their handshakes go to the fallback when
+	// they are blocked or out of data. Nil: every user is unlimited.
+	Users *users.Users
+
 	hs       *session.Server
 	dialer   net.Dialer
 	fallback *Fallback
@@ -49,7 +54,11 @@ func (s *Server) Serve(ln net.Listener) error {
 
 func (s *Server) serveConn(c net.Conn) {
 	p := &probe{Conn: c, start: time.Now()}
-	sc, _, err := s.hs.Handshake(p)
+	sc, uid, err := s.hs.Handshake(p)
+	var u *users.User
+	if err == nil {
+		u, err = s.Users.Admit(uid)
+	}
 	if err != nil {
 		if s.web != nil && isHTTP(p.sent) {
 			c.SetReadDeadline(time.Time{})
@@ -59,8 +68,9 @@ func (s *Server) serveConn(c net.Conn) {
 		s.fallback.serve(c, p.sent, &s.dialer)
 		return
 	}
+	p.Conn = u.Wire(c, len(p.sent))
 	p.pass()
-	sess := mux.Server(sc)
+	sess := mux.Server(u.Throttle(sc))
 	for {
 		st, err := sess.Accept()
 		if err != nil {

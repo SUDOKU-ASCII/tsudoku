@@ -1,0 +1,299 @@
+// Package users holds a server's users: their bandwidth limits, and their
+// monthly data quotas, with the usage kept in a file.
+package users
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/SUDOKU-ASCII/tsudoku/session"
+)
+
+// Config is a user as configured.
+type Config struct {
+	Alias     string    `json:"alias,omitempty"`     // for logs; default: the UID in hex
+	Key       string    `json:"key"`                 // the user's credential
+	Bandwidth []float64 `json:"bandwidth,omitempty"` // [down, up] Mbit/s of payload; 0: unlimited
+	Data      float64   `json:"data,omitempty"`      // GB (1e9 bytes) on the wire a month; 0: unlimited
+	Blocked   bool      `json:"blocked,omitempty"`
+}
+
+// ErrDenied is the error of a user who is blocked or has used up the quota.
+var ErrDenied = errors.New("users: denied")
+
+// Users is a server's users. A nil *Users admits every user unlimited.
+type Users struct {
+	byUID map[session.UID]*User
+	all   []*User
+	creds []string
+
+	mu    sync.Mutex // over saving
+	path  string
+	month string
+	saved uint64 // the total last saved
+}
+
+// User is one user. A nil *User is unlimited.
+type User struct {
+	alias    string
+	uid      string // hex
+	blocked  bool
+	down, up *bucket
+	limit    uint64        // bytes a month; 0: unlimited
+	used     atomic.Uint64 // wire bytes this month
+}
+
+func New(cfgs []Config) (*Users, error) {
+	us := &Users{byUID: make(map[session.UID]*User)}
+	for i, c := range cfgs {
+		uid, err := session.CredentialUID(c.Key)
+		if err != nil {
+			return nil, fmt.Errorf("users[%d]: key: not a credential", i)
+		}
+		if us.byUID[uid] != nil {
+			return nil, fmt.Errorf("users[%d]: key: listed twice", i)
+		}
+		if len(c.Bandwidth) != 0 && len(c.Bandwidth) != 2 {
+			return nil, fmt.Errorf("users[%d]: bandwidth: not [down, up]", i)
+		}
+		u := &User{alias: c.Alias, uid: hex.EncodeToString(uid[:]), blocked: c.Blocked, limit: uint64(c.Data * 1e9)}
+		if u.alias == "" {
+			u.alias = u.uid
+		}
+		if len(c.Bandwidth) == 2 {
+			u.down, u.up = newBucket(c.Bandwidth[0]), newBucket(c.Bandwidth[1])
+		}
+		us.byUID[uid] = u
+		us.all = append(us.all, u)
+		us.creds = append(us.creds, c.Key)
+	}
+	return us, nil
+}
+
+// Credentials returns the users' credentials, for session.NewServer.
+func (us *Users) Credentials() []string { return us.creds }
+
+// Admit returns the user of uid, or ErrDenied if the user is unknown,
+// blocked or out of data.
+func (us *Users) Admit(uid session.UID) (*User, error) {
+	if us == nil {
+		return nil, nil
+	}
+	u := us.byUID[uid]
+	if u == nil || u.blocked || u.limit > 0 && u.used.Load() >= u.limit {
+		return nil, ErrDenied
+	}
+	return u, nil
+}
+
+// Count charges n wire bytes and reports whether the quota is used up,
+// at which point the caller ends what carried them.
+func (u *User) Count(n int) (over bool) {
+	if u == nil || n <= 0 {
+		return false
+	}
+	t := u.used.Add(uint64(n))
+	if u.limit == 0 || t < u.limit {
+		return false
+	}
+	if t-uint64(n) < u.limit {
+		log.Printf("user %s: data used up, sessions end", u.alias)
+	}
+	return true
+}
+
+// Wire counts the bytes on c, once sent of them already read, and closes
+// c on the first byte past the quota.
+func (u *User) Wire(c net.Conn, sent int) net.Conn {
+	if u == nil {
+		return c
+	}
+	if u.Count(sent) {
+		c.Close()
+	}
+	return &wire{c, u}
+}
+
+type wire struct {
+	net.Conn
+	u *User
+}
+
+func (w *wire) Read(b []byte) (int, error) {
+	n, err := w.Conn.Read(b)
+	if w.u.Count(n) {
+		w.Conn.Close()
+	}
+	return n, err
+}
+
+func (w *wire) Write(b []byte) (int, error) {
+	n, err := w.Conn.Write(b)
+	if w.u.Count(n) {
+		w.Conn.Close()
+	}
+	return n, err
+}
+
+// Up waits until n bytes of payload may pass from the user; Down, to the
+// user. All of a user's sessions share the two buckets.
+func (u *User) Up(n int) {
+	if u != nil {
+		u.up.wait(n)
+	}
+}
+
+func (u *User) Down(n int) {
+	if u != nil {
+		u.down.wait(n)
+	}
+}
+
+// Throttle limits the payload of a session to the user's bandwidth.
+func (u *User) Throttle(rw io.ReadWriteCloser) io.ReadWriteCloser {
+	if u == nil || u.down == nil && u.up == nil {
+		return rw
+	}
+	return throttled{rw, u}
+}
+
+type throttled struct {
+	io.ReadWriteCloser
+	u *User
+}
+
+func (t throttled) Read(b []byte) (int, error) {
+	n, err := t.ReadWriteCloser.Read(b)
+	t.u.Up(n)
+	return n, err
+}
+
+func (t throttled) Write(b []byte) (int, error) {
+	t.u.Down(len(b))
+	return t.ReadWriteCloser.Write(b)
+}
+
+// bucket is a token bucket that goes into debt, so that a burst need not
+// fit it: what comes after the burst waits instead.
+type bucket struct {
+	mu     sync.Mutex
+	rate   float64 // bytes per second
+	tokens float64
+	burst  float64
+	last   time.Time
+}
+
+// newBucket returns a bucket for mbps, or nil for unlimited.
+func newBucket(mbps float64) *bucket {
+	if mbps <= 0 {
+		return nil
+	}
+	rate := mbps * 1e6 / 8
+	burst := min(max(rate/20, 2<<10), 64<<10) // 50 ms
+	return &bucket{rate: rate, tokens: burst, burst: burst, last: time.Now()}
+}
+
+func (b *bucket) wait(n int) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	now := time.Now()
+	b.tokens = min(b.tokens+now.Sub(b.last).Seconds()*b.rate, b.burst) - float64(n)
+	b.last = now
+	d := time.Duration(-b.tokens / b.rate * float64(time.Second))
+	b.mu.Unlock()
+	if d > 0 {
+		time.Sleep(d)
+	}
+}
+
+// usage is the usage file: wire bytes used in month, by UID in hex, so
+// that a new alias keeps the usage and a new key starts afresh.
+type usage struct {
+	Month string            `json:"month"`
+	Used  map[string]uint64 `json:"used"`
+}
+
+// Quotas are by calendar month, in the server's local time.
+func month(t time.Time) string { return t.Format("2006-01") }
+
+// Track restores this month's usage from path, then saves it there every
+// minute if it changed, starting over when a month begins. Call save on
+// shutdown.
+func (us *Users) Track(path string) (save func(), err error) {
+	us.path, us.month = path, month(time.Now())
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil {
+		var f usage
+		if err := json.Unmarshal(b, &f); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if f.Month == us.month {
+			for _, u := range us.all {
+				u.used.Store(f.Used[u.uid])
+			}
+		}
+	}
+	us.saved = us.total()
+	go func() {
+		for range time.Tick(time.Minute) {
+			us.save()
+		}
+	}()
+	return us.save, nil
+}
+
+func (us *Users) total() (t uint64) {
+	for _, u := range us.all {
+		t += u.used.Load()
+	}
+	return t
+}
+
+// save writes the usage, if it changed, atomically.
+func (us *Users) save() {
+	us.mu.Lock()
+	defer us.mu.Unlock()
+	if m := month(time.Now()); m != us.month {
+		us.month, us.saved = m, ^uint64(0)
+		for _, u := range us.all {
+			u.used.Store(0)
+		}
+		log.Printf("month %s: data usage starts over", m)
+	}
+	t := us.total()
+	if t == us.saved {
+		return
+	}
+	f := usage{Month: us.month, Used: make(map[string]uint64)}
+	for _, u := range us.all {
+		if n := u.used.Load(); n > 0 {
+			f.Used[u.uid] = n
+		}
+	}
+	b, _ := json.MarshalIndent(f, "", "  ")
+	tmp := us.path + ".tmp"
+	err := os.WriteFile(tmp, append(b, '\n'), 0o600)
+	if err == nil {
+		err = os.Rename(tmp, us.path)
+	}
+	if err != nil {
+		log.Printf("usage: %v", err)
+		return
+	}
+	us.saved = t
+}

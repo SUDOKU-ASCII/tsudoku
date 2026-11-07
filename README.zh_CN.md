@@ -31,7 +31,10 @@ credential:  …   用户凭据填入服务端的 users
 {
   "listen": ":443",
   "private-key": "服务端私钥",
-  "users": ["用户凭据"],
+  "users": [
+    {"alias": "alice", "key": "用户凭据", "bandwidth": [100, 20], "data": 500},
+    {"alias": "bob", "key": "用户凭据", "blocked": true}
+  ],
   "fallback": "www.example.com:443",
   "httpht": true
 }
@@ -41,11 +44,27 @@ credential:  …   用户凭据填入服务端的 users
 |---|---|---|
 | `listen` | | TCP 与 UDP 地址 |
 | `private-key` | | 服务端私钥 |
-| `users` | | 用户凭据 |
+| `users` | | 用户，见用户 |
 | `fallback` | 必填 | 握手失败的连接交给谁 |
 | `udp` | `true` | 在同一端口提供原生 UDP |
 | `httpht` | `false` | 在同一端口提供 httpht |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
+
+### 用户
+
+| 字段 | 默认 | |
+|---|---|---|
+| `key` | | 用户凭据 |
+| `alias` | 十六进制 UID | 日志中的用户名 |
+| `bandwidth` | 不限 | `[下行, 上行]`，单位 Mbit/s，按载荷计；`0` 为不限 |
+| `data` | 不限 | 每月线上流量，单位 GB（10⁹ 字节），双向合计 |
+| `blocked` | `false` | 拒绝该用户 |
+
+一个用户的所有会话（TCP、httpht 与原生 UDP）共享其带宽与流量。被封禁或
+流量用尽的用户，其握手与未知用户一样交给 fallback；流量用尽时，该用户
+现有的会话随即结束。流量按自然月计，以服务端本地时间为准。用量保存在
+配置文件旁，`server.json` 对应 `server.usage.json`，按用户 key 记录，
+因此改 alias 保留用量，换 key 则重新计；每分钟及退出时保存。
 
 ### Fallback
 
@@ -141,14 +160,15 @@ example.com                   仅该域名
 192.0.2.0/24                  网段，或单个地址
 ```
 
-不填 `rules` 时，`pac` 模式按 MetaCubeX 的 `geosite/cn.list` 与
-`geoip/cn.list` 直连中国大陆。填写的 `rules` 会替换这两个列表，因此其他
-地区用自己的列表即可：
+不填 `rules` 时，`pac` 模式按 [Loyalsoldier 的列表](https://github.com/Loyalsoldier/clash-rules)
+直连中国大陆：`direct.txt`，即 v2fly 列表中的网站加上由中国境内域名服务器
+解析的域名（dnsmasq-china-list）；`cncidr.txt`，即网段。填写的 `rules`
+会替换这两个列表，因此其他地区用自己的列表即可：
 
 ```json
 "rules": [
-  "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.list",
-  "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.list",
+  "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
+  "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt",
   "IP-CIDR,38.59.242.52/32,no-resolve",
   "_DOMAIN-SUFFIX,github.com",
   "!DOMAIN-KEYWORD,telemetry"
@@ -159,7 +179,8 @@ example.com                   仅该域名
 
 **列表。** 启动时先从缓存加载，再在后台下载替换，之后每天更新（失败则
 5 分钟后重试）。先直连下载，失败再经服务端下载。`cdn.jsdelivr.net` 上的
-列表从国内也能良好访问的镜像（testingcf、gcore、jsdmirror 等）竞速获取。
+列表从国内也能良好访问的镜像（testingcf、gcore、jsdmirror 等）竞速获取，
+GitHub 上的列表还会从 `raw.githubusercontent.com` 获取。
 缓存位于用户缓存目录下的 `tsudoku/rules`，上限 32 MiB，最久未使用的先淘汰。
 
 ### DNS

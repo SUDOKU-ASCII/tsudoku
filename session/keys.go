@@ -68,6 +68,12 @@ func parsePublic(s string) (*ecdh.PublicKey, error) {
 	return ecdh.X25519().NewPublicKey(b)
 }
 
+// CredentialUID returns the UID of a user's credential.
+func CredentialUID(cred string) (UID, error) {
+	u, _, err := parseCredential(cred)
+	return u, err
+}
+
 func parseCredential(s string) (UID, *ecdh.PublicKey, error) {
 	var u UID
 	b, err := b64.DecodeString(s)

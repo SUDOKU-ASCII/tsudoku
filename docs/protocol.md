@@ -266,6 +266,9 @@ answers probes in a way common to all servers. A fallback is `host:port`
 or an `http://` or `https://` URL, which names the same `host:port` (port
 80 or 443 by default); either way the connection is relayed raw, so a
 fallback can be a website, a port forward or the next proxy of a chain.
+A user that is blocked, or has used up their data quota, fails the
+handshake the same way, after it verifies; so does a native UDP hello,
+which gets no reply.
 
 The packed streams carry tsumux.
 

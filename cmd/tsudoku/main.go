@@ -20,6 +20,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/SUDOKU-ASCII/tsudoku/doh"
@@ -27,6 +31,7 @@ import (
 	"github.com/SUDOKU-ASCII/tsudoku/proxy"
 	"github.com/SUDOKU-ASCII/tsudoku/route"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
+	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
 
 // config is the configuration of either end: a client has a server-key.
@@ -37,8 +42,8 @@ type config struct {
 	UDP         bool    `json:"udp"`              // native UDP; off: UDP over TCP
 	HTTPHT      bool    `json:"httpht,omitempty"` // server: also accept httpht; client: connect over it
 
-	Users    []string `json:"users,omitempty"`    // server: user credentials
-	Fallback string   `json:"fallback,omitempty"` // server: host:port or http(s) URL for probes
+	Users    []users.Config `json:"users,omitempty"`    // server
+	Fallback string         `json:"fallback,omitempty"` // server: host:port or http(s) URL for probes
 
 	Server    string   `json:"server,omitempty"`     // client: server host:port, or where to reach url
 	ServerKey string   `json:"server-key,omitempty"` // client: server public key
@@ -82,7 +87,7 @@ func main() {
 		}
 	}
 	if err == nil {
-		err = run(&cfg)
+		err = run(&cfg, *path)
 	}
 	log.Fatal(err)
 }
@@ -153,7 +158,9 @@ func (cfg *config) link() (string, error) {
 	return u.String(), nil
 }
 
-func run(cfg *config) error {
+// run runs cfg, read from path for a server, which keeps its users' data
+// usage next to it: server.json in server.usage.json.
+func run(cfg *config, path string) error {
 	if cfg.PaddingRate < 0 || cfg.PaddingRate > 1 {
 		return fmt.Errorf("padding-rate %v is outside [0, 1]", cfg.PaddingRate)
 	}
@@ -163,7 +170,11 @@ func run(cfg *config) error {
 	if cfg.Fallback == "" {
 		return errors.New("fallback: required: the service, host:port or http(s) URL, that probes are relayed to")
 	}
-	hs, err := session.NewServer(cfg.PrivateKey, cfg.Users, cfg.PaddingRate)
+	us, err := users.New(cfg.Users)
+	if err != nil {
+		return err
+	}
+	hs, err := session.NewServer(cfg.PrivateKey, us.Credentials(), cfg.PaddingRate)
 	if err != nil {
 		return err
 	}
@@ -185,7 +196,19 @@ func run(cfg *config) error {
 		ht = httpht.NewServer(pub, fb.Handler())
 		web = ht
 	}
+	save, err := us.Track(strings.TrimSuffix(path, filepath.Ext(path)) + ".usage.json")
+	if err != nil {
+		return err
+	}
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		<-sig
+		save()
+		os.Exit(0)
+	}()
 	srv := proxy.NewServer(hs, fb, web)
+	srv.Users = us
 	if ht != nil {
 		go srv.Serve(ht)
 	}

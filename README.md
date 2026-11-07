@@ -34,7 +34,10 @@ credential:  …   the user's goes into the server's users
 {
   "listen": ":443",
   "private-key": "SERVER-PRIVATE-KEY",
-  "users": ["USER-CREDENTIAL"],
+  "users": [
+    {"alias": "alice", "key": "USER-CREDENTIAL", "bandwidth": [100, 20], "data": 500},
+    {"alias": "bob", "key": "USER-CREDENTIAL", "blocked": true}
+  ],
   "fallback": "www.example.com:443",
   "httpht": true
 }
@@ -44,11 +47,30 @@ credential:  …   the user's goes into the server's users
 |---|---|---|
 | `listen` | | TCP and UDP address |
 | `private-key` | | server private key |
-| `users` | | user credentials |
+| `users` | | users, see Users |
 | `fallback` | required | where connections that fail the handshake go |
 | `udp` | `true` | serve native UDP on the same port |
 | `httpht` | `false` | serve httpht on the same port |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
+
+### Users
+
+| field | default | |
+|---|---|---|
+| `key` | | the user's credential |
+| `alias` | the UID in hex | the user's name in logs |
+| `bandwidth` | unlimited | `[down, up]` in Mbit/s of payload; `0`: unlimited |
+| `data` | unlimited | GB (10⁹ bytes) on the wire a month, both ways |
+| `blocked` | `false` | refuse the user |
+
+All of a user's sessions, TCP, httpht and native UDP, share their
+bandwidth and data. The handshake of a blocked user, or of one whose data
+is used up, goes to the fallback, as an unknown user's does, and once the
+data is used up the user's sessions end. Data quotas are by calendar
+month, in the server's local time. The usage is kept next to the
+configuration, `server.json` in `server.usage.json`, by user key, so a new
+alias keeps it and a new key starts afresh; it is saved every minute and
+on exit.
 
 ### Fallback
 
@@ -153,14 +175,16 @@ example.com                   that domain only
 192.0.2.0/24                  a network, or an address
 ```
 
-Without `rules`, `pac` mode sends mainland China direct, by MetaCubeX's
-`geosite/cn.list` and `geoip/cn.list`. Given `rules` replace these lists,
-so another region uses its own:
+Without `rules`, `pac` mode sends mainland China direct, by
+[Loyalsoldier's lists](https://github.com/Loyalsoldier/clash-rules):
+`direct.txt`, the sites of v2fly's lists and the domains served by name
+servers in China (dnsmasq-china-list), and `cncidr.txt`, the networks.
+Given `rules` replace these lists, so another region uses its own:
 
 ```json
 "rules": [
-  "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.list",
-  "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.list",
+  "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
+  "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt",
   "IP-CIDR,38.59.242.52/32,no-resolve",
   "_DOMAIN-SUFFIX,github.com",
   "!DOMAIN-KEYWORD,telemetry"
@@ -174,7 +198,8 @@ rules targets given by address.
 in the background, and again every day (after 5 minutes when that fails).
 They are fetched directly and, failing that, through the server. Lists on
 `cdn.jsdelivr.net` are fetched from mirrors that also answer well from
-mainland China (testingcf, gcore, jsdmirror, …), raced. The cache, in
+mainland China (testingcf, gcore, jsdmirror, …), raced, and from
+`raw.githubusercontent.com` for those on GitHub. The cache, in
 `tsudoku/rules` under the user cache directory, keeps up to 32 MiB, the
 least recently used lists going first.
 

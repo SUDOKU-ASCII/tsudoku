@@ -21,6 +21,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/SUDOKU-ASCII/tsudoku/mux"
+	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
 
 // Over native UDP, as in juicity, each UDP association is a QUIC stream on
@@ -103,7 +104,7 @@ func (l *udpLink) tlsConfig() *tls.Config {
 // ServeUDP serves native UDP on pc until pc fails. Datagrams that are
 // neither from a known address nor a valid hello get no reply.
 func (s *Server) ServeUDP(pc *net.UDPConn) error {
-	u := newUDPServer(pc, s.hs)
+	u := newUDPServer(pc, s.hs, s.Users)
 	ln, err := (&quic.Transport{Conn: u}).Listen(u.tlsConfig(), quicConfig)
 	if err != nil {
 		return err
@@ -113,13 +114,20 @@ func (s *Server) ServeUDP(pc *net.UDPConn) error {
 		if err != nil {
 			return err
 		}
+		p := u.peer(qc.RemoteAddr())
+		if p == nil {
+			qc.CloseWithError(0, "")
+			continue
+		}
 		go func() {
 			for {
 				st, err := qc.AcceptStream(context.Background())
 				if err != nil {
 					return
 				}
-				go ServeDatagrams(newStreamDatagrams(st, nil))
+				d := newStreamDatagrams(st, nil)
+				d.user = p.user
+				go ServeDatagrams(d)
 			}
 		}()
 	}
@@ -208,6 +216,7 @@ type streamDatagrams struct {
 	buf    []byte // the message last read
 	wmu    sync.Mutex
 	out    []byte
+	user   *users.User // whose bandwidth the payload counts against, on the server
 	closed func()
 	once   sync.Once
 }
@@ -231,6 +240,7 @@ func (d *streamDatagrams) ReadDatagram() ([]byte, error) {
 		d.buf = make([]byte, n)
 	}
 	_, err = io.ReadFull(d.r, d.buf[:n])
+	d.user.Up(n)
 	return d.buf[:n], err
 }
 
@@ -240,6 +250,7 @@ func (d *streamDatagrams) WriteDatagram(msg []byte) error {
 	if len(msg) > mux.MaxDatagram {
 		return nil
 	}
+	d.user.Down(len(msg))
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
 	d.out = append(binary.BigEndian.AppendUint16(d.out[:0], uint16(len(msg))), msg...)

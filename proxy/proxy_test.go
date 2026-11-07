@@ -14,6 +14,7 @@ import (
 	"github.com/SUDOKU-ASCII/tsudoku/httpht"
 	"github.com/SUDOKU-ASCII/tsudoku/route"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
+	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
 
 func listen(t *testing.T) net.Listener {
@@ -277,5 +278,95 @@ func TestFallbackFirst(t *testing.T) {
 	b, err := io.ReadAll(c)
 	if string(b) != "220 mail.example ESMTP\r\n" || time.Since(start) > probeFirst+time.Second {
 		t.Fatalf("%q %v after %v", b, err, time.Since(start))
+	}
+}
+
+// A blocked user, or one out of data, is a probe to the fallback; a
+// throttled one gets its bandwidth.
+func TestUsers(t *testing.T) {
+	echo := listen(t)
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(c, c); c.Close() }()
+		}
+	}()
+	to := echo.Addr().(*net.TCPAddr).AddrPort()
+	spriv, spub := session.GenerateKey()
+	var cfgs []users.Config
+	var privs []string
+	for _, c := range []users.Config{{Blocked: true}, {Data: 1e-3}, {Bandwidth: []float64{16, 16}}} {
+		priv, _ := session.GenerateKey()
+		c.Key, _ = session.Credential(priv)
+		cfgs, privs = append(cfgs, c), append(privs, priv)
+	}
+	us, err := users.New(cfgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, err := session.NewServer(spriv, us.Credentials(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closer := listen(t) // the fallback, which hangs up
+	go func() {
+		for {
+			c, err := closer.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	fb, err := ParseFallback(closer.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sln := listen(t)
+	srv := NewServer(hs, fb, nil)
+	srv.Users = us
+	go srv.Serve(sln)
+	proxies := make([]string, len(privs))
+	for i, priv := range privs {
+		hc, err := session.NewClient(spub, priv, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln := listen(t)
+		go NewClient(sln.Addr().String(), hc, 1).Serve(ln)
+		proxies[i] = ln.Addr().String()
+	}
+	// echo returns how many of n bytes came back.
+	echoes := func(proxy string, n int) int {
+		c, _ := socksRequest(t, proxy, 1, addr{ip: to.Addr(), port: to.Port()})
+		go func() {
+			c.Write(make([]byte, n))
+			c.(*net.TCPConn).CloseWrite()
+		}()
+		got, _ := io.Copy(io.Discard, c)
+		return int(got)
+	}
+	if n := echoes(proxies[0], 1000); n != 0 {
+		t.Fatalf("blocked user: %d bytes", n)
+	}
+	// 1 MB on the wire is some 370 kB each way.
+	if n := echoes(proxies[1], 300e3); n != 300e3 {
+		t.Fatalf("user with data: %d bytes", n)
+	}
+	if n := echoes(proxies[1], 300e3); n >= 300e3 {
+		t.Fatal("user out of data: all of it")
+	}
+	if n := echoes(proxies[1], 1000); n != 0 {
+		t.Fatalf("user out of data: %d bytes", n)
+	}
+	start := time.Now()
+	if n := echoes(proxies[2], 1e6); n != 1e6 { // 2 MB/s each way
+		t.Fatalf("throttled user: %d bytes", n)
+	}
+	if d := time.Since(start); d < 400*time.Millisecond || d > 900*time.Millisecond {
+		t.Fatalf("throttled user: 1 MB in %v", d)
 	}
 }

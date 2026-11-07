@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/SUDOKU-ASCII/tsudoku/session"
+	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
 
 // Native UDP carries QUIC (docs/protocol.md, "UDP"). Each client socket is
@@ -41,6 +42,7 @@ type udpServer struct {
 	socket
 	pc    *net.UDPConn
 	hs    *session.Server
+	users *users.Users
 	mu    sync.RWMutex
 	peers map[netip.AddrPort]*udpPeer
 	swept time.Time
@@ -49,13 +51,14 @@ type udpServer struct {
 type udpPeer struct {
 	addr         *net.UDPAddr // as QUIC knows the peer
 	p            *session.Packets
+	user         *users.User
 	hello, reply []byte
 	send         func([]byte) error
 	seen         time.Time // of the last packet; owned by ReadFrom
 }
 
-func newUDPServer(pc *net.UDPConn, hs *session.Server) *udpServer {
-	return &udpServer{socket: pc, pc: pc, hs: hs, peers: make(map[netip.AddrPort]*udpPeer), swept: time.Now()}
+func newUDPServer(pc *net.UDPConn, hs *session.Server, us *users.Users) *udpServer {
+	return &udpServer{socket: pc, pc: pc, hs: hs, users: us, peers: make(map[netip.AddrPort]*udpPeer), swept: time.Now()}
 }
 
 func (s *udpServer) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -71,6 +74,8 @@ func (s *udpServer) ReadFrom(b []byte) (int, net.Addr, error) {
 		switch {
 		case u == nil:
 			s.accept(pkt, from)
+		case u.user.Count(n):
+			s.forget(from)
 		case bytes.Equal(pkt, u.hello): // the server hello was lost
 			s.pc.WriteToUDPAddrPort(u.reply, from)
 		default:
@@ -85,13 +90,24 @@ func (s *udpServer) ReadFrom(b []byte) (int, net.Addr, error) {
 // accept answers a datagram from an unknown address if it is a valid hello,
 // and forgets the addresses that have been silent for long.
 func (s *udpServer) accept(hello []byte, from netip.AddrPort) {
-	reply, p, _, err := s.hs.AcceptPacket(hello)
-	if err != nil {
+	reply, p, uid, err := s.hs.AcceptPacket(hello)
+	var user *users.User
+	if err == nil {
+		user, err = s.users.Admit(uid)
+	}
+	if err != nil || user.Count(len(hello)+len(reply)) {
 		return // no reply, as from a closed port
 	}
 	now := time.Now()
-	u := &udpPeer{addr: net.UDPAddrFromAddrPort(from), p: p, hello: bytes.Clone(hello), reply: reply, seen: now,
-		send: func(b []byte) error { _, err := s.pc.WriteToUDPAddrPort(b, from); return err }}
+	u := &udpPeer{addr: net.UDPAddrFromAddrPort(from), p: p, user: user, hello: bytes.Clone(hello), reply: reply, seen: now}
+	u.send = func(b []byte) error {
+		if user.Count(len(b)) {
+			s.forget(from)
+			return nil
+		}
+		_, err := s.pc.WriteToUDPAddrPort(b, from)
+		return err
+	}
 	s.mu.Lock()
 	if now.Sub(s.swept) > peerIdle {
 		for a, v := range s.peers {
@@ -104,6 +120,14 @@ func (s *udpServer) accept(hello []byte, from netip.AddrPort) {
 	s.peers[from] = u
 	s.mu.Unlock()
 	s.pc.WriteToUDPAddrPort(reply, from)
+}
+
+// forget drops the session of a user out of data: its packets are dropped
+// and its QUIC connection idles out.
+func (s *udpServer) forget(a netip.AddrPort) {
+	s.mu.Lock()
+	delete(s.peers, a)
+	s.mu.Unlock()
 }
 
 func (s *udpServer) peer(a net.Addr) *udpPeer {
