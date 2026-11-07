@@ -24,6 +24,8 @@ type Client struct {
 	hs     *session.Client
 	slots  []slot
 	next   atomic.Uint32
+	quicMu sync.Mutex
+	quic   *quicConn // native UDP
 
 	// Dial connects to the server for a new session; by default over TCP.
 	Dial func() (net.Conn, error)

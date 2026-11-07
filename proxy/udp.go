@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"errors"
-	"math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
@@ -14,250 +13,179 @@ import (
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
 
-// Native UDP: each association is one client socket, one session and, on
-// the server, one client address. An empty message is a keepalive, which
-// the server echoes.
-const (
-	udpIdle    = 60 * time.Second // silence that ends an association
-	keepMin    = 15 * time.Second // keepalives fall at random in [min, max)
-	keepMax    = 25 * time.Second
-	udpBacklog = 128 // datagrams queued per association
-)
+// Native UDP carries QUIC (docs/protocol.md, "UDP"). Each client socket is
+// one native UDP session: an ASCII hello, then datagram-codec datagrams,
+// each carrying one QUIC packet. udpServer and udpLink present these
+// sessions to quic-go as the net.PacketConn it runs on, so that nothing
+// QUIC-shaped reaches the wire, and nothing reaches QUIC that did not come
+// from an authenticated session.
 
-var errIdle = errors.New("proxy: association idle")
-
-// packets recycles the buffers of datagrams queued to associations.
-var packets = sync.Pool{New: func() any { return new([session.MaxPacket]byte) }}
-
-func recycle(b []byte) { packets.Put((*[session.MaxPacket]byte)(b[:session.MaxPacket])) }
-
-// ServeUDP serves native UDP sessions on pc until pc fails. Datagrams that
-// are neither from a known address nor a valid hello get no reply.
-func (s *Server) ServeUDP(pc *net.UDPConn) error {
-	var mu sync.Mutex
-	peers := make(map[netip.AddrPort]*udpPeer)
-	buf := make([]byte, 64<<10)
-	for {
-		n, from, err := pc.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			return err
-		}
-		pkt := buf[:n]
-		mu.Lock()
-		u := peers[from]
-		mu.Unlock()
-		switch {
-		case u == nil:
-			reply, p, _, err := s.hs.AcceptPacket(pkt)
-			if err != nil {
-				continue
-			}
-			u = &udpPeer{pc: pc, to: from, p: p, hello: bytes.Clone(pkt), reply: reply,
-				in: make(chan []byte, udpBacklog), idle: time.NewTimer(udpIdle), done: make(chan struct{})}
-			mu.Lock()
-			peers[from] = u
-			mu.Unlock()
-			pc.WriteToUDPAddrPort(reply, from)
-			go func() {
-				ServeDatagrams(u)
-				mu.Lock()
-				delete(peers, from)
-				mu.Unlock()
-			}()
-		case bytes.Equal(pkt, u.hello): // the server hello was lost
-			pc.WriteToUDPAddrPort(u.reply, from)
-		case len(pkt) <= session.MaxPacket: // larger ones no client sends
-			b := packets.Get().(*[session.MaxPacket]byte)
-			select {
-			case u.in <- b[:copy(b[:], pkt)]:
-			default: // backlog full: drop, as UDP would
-				packets.Put(b)
-			}
-		}
-	}
+// socket is what quic-go may use of a *net.UDPConn besides reads and
+// writes: deadlines, buffer sizes and the DF bit. Leaving out ReadMsgUDP
+// and WriteMsgUDP keeps quic-go to ReadFrom and WriteTo.
+type socket interface {
+	Close() error
+	LocalAddr() net.Addr
+	SetDeadline(time.Time) error
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+	SetReadBuffer(int) error
+	SetWriteBuffer(int) error
+	SyscallConn() (syscall.RawConn, error)
 }
 
-// udpPeer is the server end of a native UDP association.
+// udpServer is the server's sessions on one socket, one per client address.
+// ReadFrom answers hellos and returns the QUIC packets of the sessions;
+// WriteTo encodes a packet for the session of its address.
+type udpServer struct {
+	socket
+	pc    *net.UDPConn
+	hs    *session.Server
+	mu    sync.RWMutex
+	peers map[netip.AddrPort]*udpPeer
+	swept time.Time
+}
+
 type udpPeer struct {
-	pc           *net.UDPConn
-	to           netip.AddrPort
+	addr         *net.UDPAddr // as QUIC knows the peer
 	p            *session.Packets
 	hello, reply []byte
-	in           chan []byte
-	held         []byte // the packet of the last message returned
-	idle         *time.Timer
-	done         chan struct{}
-	once         sync.Once
+	send         func([]byte) error
+	seen         time.Time // of the last packet; owned by ReadFrom
 }
 
-// ReadDatagram returns the next message; it is valid until the next call.
-func (u *udpPeer) ReadDatagram() ([]byte, error) {
-	if u.held != nil {
-		recycle(u.held)
-		u.held = nil
-	}
+func newUDPServer(pc *net.UDPConn, hs *session.Server) *udpServer {
+	return &udpServer{socket: pc, pc: pc, hs: hs, peers: make(map[netip.AddrPort]*udpPeer), swept: time.Now()}
+}
+
+func (s *udpServer) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
-		select {
-		case pkt := <-u.in:
-			msg, ok := u.p.Decode(pkt)
-			if ok {
-				u.idle.Reset(udpIdle)
+		n, from, err := s.pc.ReadFromUDPAddrPort(b)
+		if err != nil {
+			return 0, nil, err
+		}
+		pkt := b[:n]
+		s.mu.RLock()
+		u := s.peers[from]
+		s.mu.RUnlock()
+		switch {
+		case u == nil:
+			s.accept(pkt, from)
+		case bytes.Equal(pkt, u.hello): // the server hello was lost
+			s.pc.WriteToUDPAddrPort(u.reply, from)
+		default:
+			if msg, ok := u.p.Decode(pkt); ok && len(msg) > 0 {
+				u.seen = time.Now()
+				return copy(b, msg), u.addr, nil
 			}
-			if ok && len(msg) > 0 {
-				u.held = pkt
-				return msg, nil
-			}
-			recycle(pkt)
-			if ok {
-				u.WriteDatagram(nil)
-			}
-		case <-u.idle.C:
-			return nil, errIdle
-		case <-u.done:
-			return nil, net.ErrClosed
 		}
 	}
 }
 
-func (u *udpPeer) WriteDatagram(msg []byte) error {
-	return u.p.Encode(msg, func(b []byte) error {
-		_, err := u.pc.WriteToUDPAddrPort(b, u.to)
-		return err
-	})
-}
-
-func (u *udpPeer) Close() error {
-	u.once.Do(func() { close(u.done) })
-	return nil
-}
-
-// DialUDP opens a native UDP association. It does not wait for the server:
-// datagrams written right away follow the hello.
-func (c *Client) DialUDP() (Datagrams, error) {
-	u := &udpClient{c: c, done: make(chan struct{})}
-	if err := u.relink(); err != nil {
-		return nil, err
+// accept answers a datagram from an unknown address if it is a valid hello,
+// and forgets the addresses that have been silent for long.
+func (s *udpServer) accept(hello []byte, from netip.AddrPort) {
+	reply, p, _, err := s.hs.AcceptPacket(hello)
+	if err != nil {
+		return // no reply, as from a closed port
 	}
-	go u.keepalive()
-	return u, nil
+	now := time.Now()
+	u := &udpPeer{addr: net.UDPAddrFromAddrPort(from), p: p, hello: bytes.Clone(hello), reply: reply, seen: now,
+		send: func(b []byte) error { _, err := s.pc.WriteToUDPAddrPort(b, from); return err }}
+	s.mu.Lock()
+	if now.Sub(s.swept) > peerIdle {
+		for a, v := range s.peers {
+			if now.Sub(v.seen) > peerIdle {
+				delete(s.peers, a)
+			}
+		}
+		s.swept = now
+	}
+	s.peers[from] = u
+	s.mu.Unlock()
+	s.pc.WriteToUDPAddrPort(reply, from)
 }
 
-// udpClient is the client end of a native UDP association. A server silent
-// for udpIdle gets a fresh link: a new socket, so a new client address.
-type udpClient struct {
-	c        *Client
-	link     atomic.Pointer[udpLink]
-	lastRecv atomic.Int64 // unix ns
-	buf      [64 << 10]byte
-	done     chan struct{}
-	once     sync.Once
+func (s *udpServer) peer(a net.Addr) *udpPeer {
+	ua, ok := a.(*net.UDPAddr)
+	if !ok {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.peers[ua.AddrPort()]
 }
 
+// WriteTo never fails: a packet that cannot be sent is lost, as on UDP,
+// and QUIC recovers.
+func (s *udpServer) WriteTo(b []byte, to net.Addr) (int, error) {
+	if u := s.peer(to); u != nil {
+		u.p.Encode(b, u.send)
+	}
+	return len(b), nil
+}
+
+// udpLink is a client session on a socket of its own, connected to the
+// server.
 type udpLink struct {
-	conn   net.Conn
+	socket
+	conn   *net.UDPConn
+	server *net.UDPAddr
 	hello  []byte
 	p      *session.Packets
 	finish func([]byte) error
 	ready  atomic.Bool // the server hello arrived
 }
 
-func (u *udpClient) relink() error {
-	conn, err := net.Dial("udp", u.c.server)
+func dialLink(hs *session.Client, server string) (*udpLink, error) {
+	ra, err := net.ResolveUDPAddr("udp", server)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	hello, p, finish, err := u.c.hs.PacketHello()
+	conn, err := net.DialUDP("udp", nil, ra)
+	if err != nil {
+		return nil, err
+	}
+	hello, p, finish, err := hs.PacketHello()
 	if err != nil {
 		conn.Close()
-		return err
+		return nil, err
 	}
-	l := &udpLink{conn: conn, hello: hello, p: p, finish: finish}
-	u.lastRecv.Store(time.Now().UnixNano())
-	if old := u.link.Swap(l); old != nil {
-		old.conn.Close()
-	}
-	select {
-	case <-u.done:
-		conn.Close()
-	default:
-		conn.Write(hello)
-	}
-	return nil
+	return &udpLink{socket: conn, conn: conn, server: ra, hello: hello, p: p, finish: finish}, nil
 }
 
-// keepalive resends the hello until the server answers, then keeps the
-// association alive, and relinks when the server has gone silent.
-func (u *udpClient) keepalive() {
-	retry := time.Second
+func (l *udpLink) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
-		l := u.link.Load()
-		wait := keepMin + rand.N(keepMax-keepMin)
-		if !l.ready.Load() {
-			wait, retry = retry, min(2*retry, keepMax)
+		n, err := l.conn.Read(b)
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			continue // the server is not up (yet)
 		}
-		select {
-		case <-time.After(wait):
-		case <-u.done:
-			return
-		}
-		switch {
-		case time.Since(time.Unix(0, u.lastRecv.Load())) > udpIdle:
-			if u.relink() == nil {
-				retry = time.Second
-			}
-		case !l.ready.Load():
-			l.conn.Write(l.hello)
-		default:
-			u.WriteDatagram(nil)
-		}
-	}
-}
-
-// ReadDatagram returns the next message; it is valid until the next call.
-func (u *udpClient) ReadDatagram() ([]byte, error) {
-	for {
-		l := u.link.Load()
-		n, err := l.conn.Read(u.buf[:])
 		if err != nil {
-			select {
-			case <-u.done:
-				return nil, net.ErrClosed
-			default:
-			}
-			if u.link.Load() != l || errors.Is(err, syscall.ECONNREFUSED) {
-				continue // relinked, or the server is not up (yet)
-			}
-			return nil, err
+			return 0, nil, err
 		}
-		pkt := u.buf[:n]
+		pkt := b[:n]
 		if !l.ready.Load() {
-			if l.finish(pkt) == nil {
-				l.ready.Store(true)
-				u.lastRecv.Store(time.Now().UnixNano())
-			}
+			l.ready.Store(l.finish(pkt) == nil)
 			continue
 		}
-		if msg, ok := l.p.Decode(pkt); ok {
-			u.lastRecv.Store(time.Now().UnixNano())
-			if len(msg) > 0 {
-				return msg, nil
-			}
+		if msg, ok := l.p.Decode(pkt); ok && len(msg) > 0 {
+			return copy(b, msg), l.server, nil
 		}
 	}
 }
 
-func (u *udpClient) WriteDatagram(msg []byte) error {
-	l := u.link.Load()
-	return l.p.Encode(msg, func(b []byte) error {
-		_, err := l.conn.Write(b)
-		return err
-	})
+// WriteTo sends b to the server, preceded by the hello until the server
+// hello arrives: QUIC's retransmissions also retransmit the hello. Like
+// udpServer.WriteTo, it never fails.
+func (l *udpLink) WriteTo(b []byte, _ net.Addr) (int, error) {
+	if !l.ready.Load() {
+		l.conn.Write(l.hello)
+	}
+	l.p.Encode(b, l.write)
+	return len(b), nil
 }
 
-func (u *udpClient) Close() error {
-	u.once.Do(func() {
-		close(u.done)
-		u.link.Load().conn.Close()
-	})
-	return nil
+func (l *udpLink) write(b []byte) error {
+	_, err := l.conn.Write(b)
+	return err
 }
