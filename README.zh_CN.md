@@ -1,7 +1,8 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo.zh_CN-dark.svg">
-    <img src="assets/logo.zh_CN.svg" alt="tsudoku：每个字节，都是一道数独" width="100%">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo.zh_CN.svg">
+    <img src="assets/logo.zh_CN.png" alt="tsudoku：每个字节，都是一道数独" width="100%">
   </picture>
 </p>
 
