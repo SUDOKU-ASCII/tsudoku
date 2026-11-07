@@ -1,0 +1,508 @@
+# tsudoku protocol, version 1
+
+This document is normative. The key words MUST, SHOULD and MAY are used as
+in RFC 2119. Sections marked *informative* describe the reference
+implementation where it makes choices that a peer never needs to reproduce.
+
+Contents: Overview · Notation · Sudoku · Stream · ASCII codec · Packed codec ·
+Datagram codec · Padding · Keys · Handshake · Session · tsumux · Proxy ·
+UDP · httpht · Versioning · Threat model · Test vectors.
+
+## Overview
+
+A client and a server share nothing but keys: the server has a static X25519
+key pair `s, S`, each user has a key pair `u, U`. The client knows `S` and
+`u`; the server knows `s` and, per user, a credential `uid | U`.
+
+```
+TCP     client hello (ASCII) | packed c2s ...       one port serves TCP,
+        server hello (ASCII) | packed s2c ...       UDP and httpht
+        └ tsumux frames: streams (TCP), datagram streams (UDP over TCP)
+
+UDP     client hello (ASCII, one datagram), then datagram-codec datagrams
+        server hello (ASCII, one datagram), then datagram-codec datagrams
+
+httpht  the TCP byte stream above, carried by HTTP POST requests
+```
+
+Everything on the wire is sudoku symbols: hints (ASCII) during the
+handshake, packed 10-bit symbols afterwards. The client always speaks first
+and never waits for the server before sending data (0-RTT). A server that
+cannot verify what it receives never answers.
+
+## Notation
+
+`|` concatenates. `uint16be(x)` and `uint64be(x)` are big-endian. `[a, b)` is
+a half-open range. `H` is SHA-256. Keys and credentials are written as
+unpadded base64url of their raw bytes (32-byte keys, 40-byte credentials).
+
+## Sudoku
+
+A grid is a solved 4×4 sudoku; cell `i ∈ [0, 16)` is row `i/4`, column
+`i%4` and holds a value in `[0, 4)`. Rows, columns and the four 2×2 boxes
+each hold every value once.
+
+`Grids` lists all 288 grids in canonical order: a depth-first search filling
+cells 0..15 in order and trying values 0..3 in ascending order at each cell.
+
+A template is a set of five cells `T = (c0 < c1 < c2 < c3 < c4)`. Projecting
+grid `g` through `T` gives the 10-bit value
+
+    project(g, T) = g[c0] | g[c1]<<2 | g[c2]<<4 | g[c3]<<6 | g[c4]<<8
+
+A template is universal if its projections of all 288 grids are distinct.
+There are exactly 32 universal templates. `Templates` lists them in
+lexicographic order of `(c0, ..., c4)`.
+
+## Stream
+
+Tables are derived from a key with a deterministic byte stream. Every
+implementation MUST reproduce it bit for bit:
+
+    k       = HMAC-SHA256(key, label)
+    block_i = HMAC-SHA256(k, uint64be(i)),  i = 0, 1, 2, ...
+
+The blocks are concatenated and read as big-endian `uint32` values.
+
+- `Intn(n)` draws `v` and accepts it if `v < 2^32 − (2^32 mod n)`. If not,
+  it draws again. It returns `v mod n`. When `2^32 mod n = 0`, every draw is
+  accepted.
+- `Perm(n)` starts from `p = [0, 1, ..., n−1]`. For `i` from `n−1` down
+  to 1, it swaps `p[i]` with `p[Intn(i+1)]`.
+
+## ASCII codec
+
+The ASCII codec carries the handshake only. Its tables are keyed by the raw
+32 bytes of `S`. The label is `"tsudoku ascii up"` for client to server and
+`"tsudoku ascii down"` for server to client.
+
+`perm = Perm(288)` of the stream. Byte `b` maps to grid `Grids[perm[b]]`;
+grids `perm[256..287]` carry no byte.
+
+A hint for value `v` at cell `c` is the byte `0x40 | v<<4 | c`. Hint `0x7F`
+(value 3 at cell 15) is sent as `'\n'` (0x0A). A byte is sent as four hints
+at distinct cells, in any order, whose cell values occur together in exactly
+that grid. The encoder SHOULD pick a quadruple uniformly among all such
+quadruples and SHOULD shuffle the four hints. Padding bytes are
+`0x20..0x3F` and may appear before any hint.
+
+The decoder:
+
+- skips padding;
+- treats `'\n'` and `0x7F` as the hint `0x7F`;
+- intersects the grid sets of each group of four hints.
+
+The result MUST be exactly one grid, and that grid MUST carry a byte. Any
+other input byte is an error. Every byte on the wire is printable ASCII or
+`'\n'`.
+
+## Packed codec
+
+The packed codec carries each direction of a TCP session after the
+handshake. Its key is the direction's session key (`c2s` or `s2c`, see
+Handshake) and its label is `"tsudoku packed"`.
+
+The wire is a sequence of 5-byte groups. A group read as a little-endian
+40-bit integer holds four 10-bit symbols; symbol `k` is bits `10k..10k+9`.
+
+Table derivation, in stream order:
+
+1. `grid = Perm(288)`. Byte `b ∈ [0, 256)` maps to grid index `grid[b]`;
+   `grid[256..287]` are spare grids.
+2. For each epoch in turn: `t = Intn(32)`, then `mask = Intn(1024)`.
+
+An epoch is 16384 consecutive symbols, padding included. Epochs are counted
+from the first symbol of the direction. Within an epoch, byte `b` is the
+symbol
+
+    project(Grids[grid[b]], Templates[t]) XOR mask
+
+The other 768 symbol values are padding: the 736 values no grid projects
+to, plus the 32 spare grids, all XOR mask. Decoders MUST skip padding.
+
+Encoders MUST end every write on a whole group, filling the last group with
+padding. Every write is therefore self-contained on the wire. Encoders
+SHOULD draw padding symbols uniformly from the 768.
+
+## Datagram codec
+
+The datagram codec carries native UDP. Every datagram decodes on its own,
+whatever was lost or reordered before it. The key is the direction's session
+key and the label is `"tsudoku datagram"`.
+
+Table derivation, in stream order:
+
+1. `grid = Perm(288)`, as in the packed codec.
+2. The base epoch: `(Intn(32), Intn(1024))`.
+3. For `s = 0..255`, epoch `sel[s]`: `(Intn(32), Intn(1024))`.
+
+A datagram is one or more whole groups. Its first symbol is the selector:
+the symbol of byte `s` under the base epoch, with `s` chosen uniformly at
+random by the sender. Every later symbol is data or padding under epoch
+`sel[s]`, with symbols defined as in the packed codec.
+
+A receiver MUST drop a datagram if any of these holds:
+
+- its length is zero or not a multiple of 5;
+- its selector is not a data symbol under the base epoch.
+
+The datagram's plaintext is its data bytes in order.
+
+## Padding
+
+`padding-rate` `r ∈ [0, 1]` is a local setting; peers need not agree on it.
+An encoder SHOULD emit on average `r` padding units per data unit, placed at
+random. A unit is a hint for ASCII and a symbol for the packed and datagram
+codecs. Padding forced by group alignment counts towards `r`.
+
+*Informative.* The reference padder places pad `m` at a uniformly random
+point of its own window `(m/r, (m+1)/r]` of data units. Placement is thus
+random, and the count never drifts from `r` by more than one pad.
+Randomness comes from a fast non-cryptographic generator seeded from the
+OS; it only selects among choices the peer never needs to reproduce.
+
+## Keys
+
+- `uid = H(u)[:8]`, the first 8 bytes of SHA-256 of the user's raw private
+  key. Only the user can compute it.
+- `credential = base64url(uid | U)`, the server's entry for a user.
+
+## Handshake
+
+The handshake follows the Noise symmetric state. Let `protocol` be the
+ASCII string `"tsudoku/1"`.
+
+    h = ck = H(protocol | S)
+    absorb(x):    h = H(h | x)
+    mix(dh):      prk = HKDF-Extract(salt = ck, ikm = dh)
+                  ck  = HKDF-Expand(prk, "ck", 32)
+                  returns HKDF-Expand(prk, "k", 32)
+    key(label)  = HKDF-Expand(ck, label, 32)        (ck used as the PRK)
+    xor(k, l, x)= x XOR SHAKE256(l | k)[:len(x)]
+    tag(k, x)   = HMAC-SHA256(k, h | x)[:16]
+
+`DH` is X25519. An all-zero DH output MUST fail the handshake.
+
+**Extensions** are records `type(1) | len(1) | value`. Type 0 is padding;
+its value is any bytes. Receivers MUST ignore unknown types. Senders
+SHOULD add one padding record of random length.
+
+**Client hello.** The client generates an ephemeral key pair `e, E`, then:
+
+    absorb(E);                k1 = mix(DH(e, S))
+    body  = uint64be(unix_ms) | extensions
+    head  = xor(k1, "head", uid | uint16be(len(body)));   absorb(head)
+    k2    = mix(DH(u, S))
+    body' = xor(k2, "body", body);  t1 = tag(k2, body');  absorb(body' | t1)
+    c2s   = key("c2s")
+    message = E | head | body' | t1
+
+**Server checks.** The server reads 42 bytes, then derives `k1` and
+unmasks `head`. It fails the handshake unless:
+
+- `uid` names a user;
+- `8 ≤ len(body) ≤ 1024`;
+- `t1` verifies;
+- `|now − unix_ms| ≤ 2 min`;
+- `E[:16]` was not seen in the last 4 minutes, at least. The replay cache
+  MUST cover the whole time window.
+
+**Server hello.** The server generates `f, F`, then:
+
+    absorb(F);  mix(DH(f, E));  k3 = mix(DH(f, U))
+    head  = xor(k3, "head", uint16be(len(ext)));  absorb(head)
+    ext'  = xor(k3, "body", ext);  t2 = tag(k3, ext');  absorb(ext' | t2)
+    s2c   = key("s2c")
+    message = F | head | ext' | t2
+
+The client requires `len(ext) ≤ 1024` and a valid `t2`. Note that the
+`body'` and `ext'` absorbed above are the masked bytes.
+
+**Properties.**
+
+- Only the holder of `s` can produce `t2`, and only the holder of `u` can
+  produce `t1`.
+- `c2s` and `s2c` depend on ephemeral DH results: `c2s` on `DH(e, S)`, and
+  `s2c` also on `DH(f, E)` and `DH(f, U)`.
+- Fields and lengths are masked, so nothing in a hello is fixed except its
+  alphabet.
+
+**Encoding.** The client hello is ASCII encoded with the up table and the
+server hello with the down table. Each is followed directly by that
+direction's packed stream.
+
+## Session
+
+On TCP:
+
+1. The client sends its hello together with its first packed bytes in one
+   write (0-RTT).
+2. The client verifies the server hello on its first read. A failure ends
+   the session.
+3. The server answers a valid hello at once.
+
+A server that fails a handshake MUST NOT send anything. The reference
+server keeps reading and discarding input until a random deadline in
+`[10 s, 40 s)` from accept, then closes. It sets the same deadline for the
+whole handshake. Such a server looks like a silent service with no fixed
+timing.
+
+The packed streams carry tsumux.
+
+## tsumux
+
+tsumux is a sequence of frames:
+
+    type(1) | stream id(4, big endian) | length(2, big endian) | payload
+
+`length ≤ 16384`. A larger length is a protocol error. A protocol error
+ends the session.
+
+| type | name   | payload                          |
+|------|--------|----------------------------------|
+| 0x00 | data   | stream bytes                     |
+| 0x01 | open   | kind(1) \| address               |
+| 0x02 | fin    | none: sender writes no more      |
+| 0x03 | reset  | none: stream aborted both ways   |
+| 0x04 | window | uint32be credit increment        |
+| 0x05 | dgram  | one datagram                     |
+| 0x06 | ping   | 8 bytes, echoed in a pong        |
+| 0x07 | pong   | the ping's payload               |
+
+- **Types.** 0x08..0x7F are reserved; receiving one is a protocol error.
+  0x80..0xFF are extensions; receivers that do not know one MUST skip it.
+- **Stream ids.** Only the client opens streams, with odd ids starting at 1
+  and increasing by 2. Even ids are reserved for server-opened streams in a
+  later version. Ping and pong use id 0. An open frame for an id already in
+  use, an even id, or with an empty payload is a protocol error. Frames for
+  unknown ids are ignored, since they race closes.
+- **Kinds.** 0 is a byte stream to the address in the open frame. 1 is a
+  datagram stream; its open address is empty. A server MUST reset a stream
+  of a kind it does not know.
+- **0-RTT.** Data and datagrams MAY follow an open frame at once. A server
+  that cannot take a stream resets it.
+- **Flow control.** Each direction of a byte stream starts with 262144
+  bytes of credit. Window frames add credit. A sender MUST NOT exceed its
+  credit; unread data beyond what a receiver granted is a protocol error.
+
+  *Informative.* The reference receiver returns credit after reading a
+  quarter of its window. It doubles the window, up to 16 MiB, when the
+  window was drained in under two round trips. Slow readers therefore
+  never hold more than their current window.
+- **Ending.** fin half-closes. A stream ends when both sides have sent fin,
+  or on reset. Closing before the peer's fin sends reset.
+- **Datagrams.** dgram frames are unreliable. A sender MAY drop them under
+  congestion instead of queueing them, and a receiver MAY drop them when
+  its queue is full.
+- **Liveness.** Each side pings at random intervals in `[10 s, 20 s)` and
+  ends the session after 60 s without receiving any frame. Pongs measure
+  round-trip time.
+
+*Informative.* Writers coalesce queued frames into one write. Control
+frames never wait behind data, so flow control cannot deadlock and one
+stalled stream does not block others.
+
+## Proxy
+
+Addresses use the SOCKS5 encoding:
+
+    atyp(1) | host | port(2, big endian)
+
+where atyp 1 is IPv4 (4 bytes), 3 is a domain name (a length byte, 1..255,
+then the name) and 4 is IPv6 (16 bytes).
+
+- **TCP.** A kind-0 open frame carries the target address. The server dials
+  the target and relays bytes both ways.
+- **UDP.** Every datagram is `address | payload`. From client to server the
+  address is the destination; from server to client it is the source. The
+  server relays each association through one unconnected UDP socket (full
+  cone). It resolves each domain name once per association. A SOCKS5 UDP
+  request minus its first 3 bytes is already a tsudoku datagram.
+
+The client accepts SOCKS5 (CONNECT and UDP ASSOCIATE, no authentication)
+and HTTP CONNECT on one port. It spreads streams over a small pool of
+sessions.
+
+## UDP
+
+A server MUST serve TCP and UDP on the same port. A client sends UDP
+associations over native UDP, or, with native UDP disabled, as kind-1 tsumux
+streams (UDP over TCP).
+
+**Native UDP handshake.**
+
+1. The client sends the ASCII-encoded client hello as one datagram. Its
+   padding is bounded so that the datagram fits 1400 bytes. The reference
+   bound is `min(255, ⌊1400 / (4(1+r))⌋ − 70)` padding-record bytes.
+2. The server answers with the ASCII-encoded server hello as one datagram.
+3. Session keys and checks are as for TCP. Datagrams use the datagram codec,
+   keyed with `c2s` and `s2c` respectively.
+
+**Framing.** Each datagram's plaintext is `head(1) | body`, and datagrams
+SHOULD NOT exceed 1400 bytes.
+
+- `head = 0`: `body` is one whole message.
+- otherwise `head = count<<4 | index`, with `2 ≤ count ≤ 15` and
+  `index < count`, and `body = id(2, big endian) | piece`. A message is the
+  concatenation of the pieces with one sender-chosen `id`, in index order.
+
+Receivers SHOULD discard partial messages after 2 s and bound how many they
+keep (the reference keeps 32). Senders drop messages that would need more
+than 15 datagrams.
+
+**Associations.**
+
+- One association is one client socket, so one client address, and one
+  session. Messages are proxy datagrams.
+- An empty message is a keepalive. The client sends one at random intervals
+  in `[15 s, 25 s)`, and the server echoes it.
+- The client resends the hello until a valid server hello arrives, waiting
+  1 s and then doubling the wait up to 25 s. Data datagrams MAY follow the
+  first hello at once.
+- The server answers a byte-identical repeat of the accepted hello from the
+  same address with the same reply. The replay cache rejects that hello
+  from anywhere else.
+- The server drops datagrams from unknown addresses that are not a valid
+  hello, without reply. It ends an association after 60 s without a valid
+  datagram.
+- A client that has received nothing for 60 s starts over with a new socket
+  and a new hello.
+
+## httpht
+
+httpht carries the TCP byte stream of a session over HTTP requests, so
+that it can pass through CDNs and HTTP proxies.
+
+**Port sharing.** The server listens for httpht on its TCP port. A
+connection whose first 8 bytes begin with `GET `, `POST `, `HEAD `, `PUT `,
+`DELETE `, `OPTIONS `, `PATCH ` or `PRI ` is served as HTTP/1.1, or as
+HTTP/2 without TLS for CDN origins. Any other connection is tsudoku.
+
+**Tokens.** Every request is `POST <prefix>/<token>`. The prefix is chosen
+by the client configuration and ignored by the server.
+
+    token  = base64url(nonce(12) | masked(21) | tag(8) | padding(0..15))
+    masked = (sid(16) | kind(1) | seq(uint32be)) XOR SHAKE256(k | nonce)[:21]
+    tag    = HMAC-SHA256(k, nonce | masked)[:8]
+    k      = H("tsudoku httpht" | S_text)
+
+- `S_text` is the server public key as configured: the base64url string.
+- `nonce` and `padding` are random.
+- `kind` is 0 for push and 1 for pull.
+- A request with an invalid token, an unknown kind or another method gets
+  `404`, as from a plain web server.
+
+Paths are therefore fresh, of random length, and fixed only in the prefix.
+
+**Connections.** A random `sid` names one carried connection. Its bytes are
+exactly those of a TCP session.
+
+- **Push.** The request body carries up to 262144 upstream bytes. Push
+  `seq` counts from 0. The server reorders pushes by `seq` within a window
+  of 16 and rejects repeats and pushes beyond the window with `400`. The response is
+  an empty `200` once the bytes are accepted; the server MAY delay it as
+  backpressure. Clients keep at most 4 pushes in flight.
+- **Pull.** The response streams downstream bytes. The server flushes after
+  every write and ends the response at a random time in `[20 s, 40 s)`.
+  Pull `seq` counts from 0, and a newer pull supersedes an older one. The
+  client keeps exactly one pull open, opening the next as soon as one ends.
+  The server ends a pull only between writes, so no byte is lost unless the
+  response breaks, which ends the connection.
+- **Responses.** All carry `Cache-Control: no-store` and
+  `Content-Type: application/octet-stream`. Requests are POSTs with
+  unique paths, so caches never serve or freeze them.
+- **Lifecycle.**
+  - Pull 0, or any push with `seq < 16`, may start a connection, since
+    concurrent pushes race each other. Other requests for an unknown
+    `sid` get `404`.
+  - The server ends a connection after 60 s without requests.
+  - A client fails its connection on any response other than `200`.
+
+A CDN in front of httpht MUST pass streaming responses through without
+buffering them whole. Otherwise downstream latency rises to the pull
+duration.
+
+## Versioning
+
+- The protocol name `"tsudoku/1"` is bound into the handshake. Peers of
+  different major versions fail the handshake, so the server stays silent.
+- New capabilities go in hello extensions (ignored when unknown), tsumux
+  extension frames 0x80..0xFF (skipped when unknown), new stream kinds
+  (reset when unknown) and server-opened even stream ids.
+- httpht kinds 2..255 are reserved.
+- Fixed constants are part of version 1:
+  - the stream labels;
+  - the 16384-symbol epoch;
+  - the 288-grid tables;
+  - the frame layouts.
+
+## Threat model
+
+tsudoku aims to make its traffic indistinguishable from unremarkable
+traffic for an observer who does not hold the keys. It also authenticates
+both ends of the handshake.
+
+- **Handshake.** It is authenticated, replay-protected (time window plus
+  replay cache) and forward secret: session keys depend on ephemeral DH.
+  Probes and replays get silence, never an error.
+- **Data plane.** It is not encrypted and not authenticated. The session
+  keys only select the sudoku tables, which hide structure but are no
+  cipher: an adversary who knows or guesses enough plaintext can recover a
+  direction's mapping, and an active attacker can alter bytes undetected.
+  Applications MUST protect confidentiality and integrity end to end, as
+  TLS to the target does. AEAD on the data plane is left to a later
+  version.
+- **Credentials.** A user's private key is also their identity
+  (`uid = H(u)[:8]`). Anyone holding it can act as the user. Server
+  operators hold only credentials, which cannot impersonate users.
+
+## Test vectors
+
+All bytes are hex unless noted.
+
+**Sudoku tables.**
+
+    Grids[0]    = 0 1 2 3 2 3 0 1 1 0 3 2 3 2 1 0
+    Grids[1]    = 0 1 2 3 2 3 0 1 1 2 3 0 3 0 1 2
+    Grids[287]  = 3 2 1 0 1 0 3 2 2 3 0 1 0 1 2 3
+    Templates[0] = (0 1 4 10 15)   Templates[1] = (0 1 4 11 14)
+    Templates[31] = (3 6 9 12 13)
+
+**Stream**, key `"tsudoku"`, label `"test"`.
+
+    first uint32s = 6f270c54 0871976d 9f6bdce8 5cc93a97
+    Perm(288)[:16] = 71 31 146 235 202 268 205 80 96 59 124 20 123 256 277 5
+
+**Codecs**, key = `000102…1f` (32 bytes).
+
+    ASCII "tsudoku ascii up": perm[0x00] = 82, perm[0x41] = 272, perm[0xff] = 42
+      one encoding of "hi" (rate 0): "NUirqofX"
+    packed: grid[:8] = 196 207 146 253 232 179 60 267
+      epochs: (t 4, mask 648), (t 11, mask 124), (t 15, mask 375)
+      "tsudoku!" at rate 0 = bafb67218cec6c6da11f
+    datagram: grid[:4] = 247 6 87 286, base = (t 11, mask 255)
+      sel[0] = (3, 398), sel[1] = (5, 360), sel[2] = (10, 878)
+      c781ada437 decodes to "abc"
+
+**Keys**, private key = `0102…20` (32 bytes).
+
+    private    = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA
+    public     = B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw
+    uid        = ae216c2ef5247a37
+    credential = riFsLvUkejcHo3y8FCCTyLdV3BsQ6Gy0JjdK0WqoU-0L38CyuG0cfA
+
+**Handshake primitives.** `S` is the public key above. Run in order:
+
+    h = ck                 = 9b06ffa5418b2bc5eab18638e5975e4a2489dadb16546cf892b101bd97eb5078
+    absorb("abc"): h       = be23968ca5fbba9c9e19e20d1728bbc1a0c181eaca8b73d5da1923b121740cd3
+    k = mix(42 × 32):  k   = b53b4aa7ff555bd560c0a07fd5921c91b41e8c920b186c6a696589d3c65542e8
+                       ck  = 55809f6d569b6941558ca7ae1fb8c495234a87c273579320f3c977858e04c1e4
+    key("c2s")             = e2f5fc310f4316b260b5718f4d0731987b4e1d652780e16588bc162568798bfd
+    xor(k, "head", 00 × 10)= a7dcf57f51ffe89ab565
+    tag(k, "abc")          = 9c30d94d72e097ab5a43bab8b8c1334f
+
+**httpht**, `S_text` as above.
+
+    k = 2c66ddefbd1c0c9a23b08062a4e2739c02c488f598542e30f2afd3fb89c8b110
+    token ST8n-enyjrbLB9C86nSBeBmRiQutZHk2a4UgG3e6dxQupABXvl9-16V_1aU44FQHpSUNDz8
+      = sid 000102…0f, kind 1 (pull), seq 7

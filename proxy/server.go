@@ -62,8 +62,13 @@ func (s *Server) serveConn(c net.Conn) {
 }
 
 func (s *Server) serveStream(st *mux.Stream) {
-	if st.Kind() == mux.KindDatagram {
+	switch st.Kind() {
+	case mux.KindDatagram:
 		ServeDatagrams(st)
+		return
+	case mux.KindStream:
+	default: // a kind from a later version
+		st.Close()
 		return
 	}
 	a, rest, err := parseAddr(st.Addr())
