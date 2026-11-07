@@ -115,7 +115,7 @@ func (u *User) Count(n int) (over bool) {
 		return false
 	}
 	if t-uint64(n) < u.limit {
-		logs.Info.Printf("user %s: data used up, sessions end", u.alias)
+		logs.Info.Printf("%s › data used up, sessions end", u.alias)
 	}
 	return true
 }
@@ -281,7 +281,7 @@ func (us *Users) save() {
 		for _, u := range us.all {
 			u.used.Store(0)
 		}
-		logs.Info.Printf("users: %s: data usage starts over", m)
+		logs.Info.Printf("users › %s · data usage starts over", m)
 	}
 	t := us.total()
 	if t == us.saved {
@@ -300,7 +300,7 @@ func (us *Users) save() {
 		err = os.Rename(tmp, us.path)
 	}
 	if err != nil {
-		logs.Error.Printf("users: %v", err)
+		logs.Error.Printf("users › %v", err)
 		return
 	}
 	us.saved = t

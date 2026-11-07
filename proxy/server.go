@@ -62,9 +62,9 @@ func (s *Server) serveConn(c net.Conn) {
 	}
 	if err != nil {
 		if u != nil { // known, but blocked or out of data
-			logs.Debug.Printf("%v %v: fallback: %v", c.RemoteAddr(), u, err)
+			logs.Debug.Printf("%v › %v · fallback: %v", u, c.RemoteAddr(), err)
 		} else {
-			logs.Debug.Printf("%v: fallback: %v", c.RemoteAddr(), err)
+			logs.Debug.Printf("%v › fallback: %v", c.RemoteAddr(), err)
 		}
 		if s.web != nil && isHTTP(p.sent) {
 			c.SetReadDeadline(time.Time{})
@@ -79,13 +79,13 @@ func (s *Server) serveConn(c net.Conn) {
 	sess := mux.Server(u.Throttle(sc))
 	var who string // for the log; "" costs nothing to log
 	if logs.Debug.On() {
-		who = c.RemoteAddr().String() + " " + u.String()
-		logs.Debug.Printf("%s: session over %s", who, c.RemoteAddr().Network())
+		who = u.String() + " › " + c.RemoteAddr().String()
+		logs.Debug.Printf("%s · session over %s", who, c.RemoteAddr().Network())
 	}
 	for {
 		st, err := sess.Accept()
 		if err != nil {
-			logs.Debug.Printf("%s: session ends: %v", who, err)
+			logs.Debug.Printf("%s · session ends: %v", who, err)
 			return
 		}
 		go s.serveStream(st, who)
@@ -95,7 +95,7 @@ func (s *Server) serveConn(c net.Conn) {
 func (s *Server) serveStream(st *mux.Stream, who string) {
 	switch st.Kind() {
 	case mux.KindDatagram:
-		logs.Debug.Printf("%s: udp", who)
+		logs.Debug.Printf("%s · udp", who)
 		ServeDatagrams(st)
 		return
 	case mux.KindStream:
@@ -110,7 +110,7 @@ func (s *Server) serveStream(st *mux.Stream, who string) {
 	}
 	c, err := s.dialer.Dial("tcp", a.String())
 	if logs.Debug.On() {
-		logs.Debug.Printf("%s: tcp %v%s", who, a, failure(err))
+		logs.Debug.Printf("%s · tcp %v%s", who, a, failure(err))
 	}
 	if err != nil {
 		st.Close()

@@ -106,10 +106,10 @@ func (c *Client) session(sl *slot, old *mux.Session) (*mux.Session, error) {
 	}
 	sess := mux.Client(sc)
 	if logs.Debug.On() {
-		logs.Debug.Printf("server %s: session", c.server)
+		logs.Debug.Printf("server %s › session", c.server)
 		go func() {
 			<-sess.Done()
-			logs.Debug.Printf("server %s: session ends: %v", c.server, sess.Err())
+			logs.Debug.Printf("server %s › session ends: %v", c.server, sess.Err())
 		}()
 	}
 	sl.sess = sess
@@ -142,10 +142,10 @@ func (c *Client) reached(way int, err error) {
 	name := [...]string{"session", "native UDP"}[way]
 	if err != nil {
 		if !c.down[way].Swap(true) {
-			logs.Warn.Printf("server %s: %s: %v", c.server, name, err)
+			logs.Warn.Printf("server %s › %s: %v", c.server, name, err)
 		}
 	} else if c.down[way].Load() && c.down[way].Swap(false) {
-		logs.Info.Printf("server %s: %s up again", c.server, name)
+		logs.Info.Printf("server %s › %s up again", c.server, name)
 	}
 }
 
@@ -208,7 +208,7 @@ func (c *Client) connect(from net.Addr, a addr) (conn net.Conn, err error) {
 		conn, err = c.open(mux.KindStream, appendAddr(nil, a))
 	}
 	if logs.Debug.On() {
-		logs.Debug.Printf("%v: tcp %v → %v%s", from, a, act, failure(err))
+		logs.Debug.Printf("%v › tcp %v → %v%s", from, a, act, failure(err))
 	}
 	return conn, err
 }
@@ -353,7 +353,7 @@ func (c *Client) associate(conn net.Conn, r io.Reader) error {
 					ways[act], err = c.OpenUDP()
 				}
 				if logs.Debug.On() {
-					logs.Debug.Printf("%v: udp %v → %v%s", from, a, act, failure(err))
+					logs.Debug.Printf("%v › udp %v → %v%s", from, a, act, failure(err))
 				}
 				if err != nil {
 					continue

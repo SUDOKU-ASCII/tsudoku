@@ -1,8 +1,13 @@
 // Package logs writes the log to standard error, a line an event, the
-// subject first:
+// subject first and set off by " › ", the parts of a line by " · ":
 //
-//	2026/11/07 15:04:05 INFO  server on [::]:443, tcp+udp, 2 users, fallback https://www.example.com
-//	2026/11/07 15:04:09 DEBUG 203.0.113.9:40112 alice: tcp example.com:443
+//	2026-11-07 15:04:05  INFO   server listening on [::]:443 · tcp+udp · 2 users · fallback https://www.example.com
+//	2026-11-07 15:04:09  DEBUG  alice › 203.0.113.9:40112 · tcp example.com:443
+//	2026-11-07 15:04:09  DEBUG  127.0.0.1:53122 › tcp github.com:443 → proxy
+//
+// On a terminal, unless NO_COLOR is set, the time is dimmed, the level
+// colored, the subject bold and a route (→ direct, proxy or reject)
+// colored by where it goes.
 //
 // A line below the level set costs a comparison, plus whatever its
 // arguments cost to make: calls whose arguments allocate, as on every
@@ -10,10 +15,14 @@
 package logs
 
 import (
+	"bytes"
 	"fmt"
-	"log"
+	"io"
 	"os"
+	"runtime"
 	"slices"
+	"sync"
+	"time"
 )
 
 type Level int32
@@ -29,11 +38,37 @@ var names = [...]string{"error", "warn", "info", "debug"}
 
 var (
 	level = Info
-	out   = [...]*log.Logger{logger("ERROR "), logger("WARN  "), logger("INFO  "), logger("DEBUG ")}
+	color = terminal()
+
+	mu  sync.Mutex // serializes writes to out
+	out io.Writer  = os.Stderr
+
+	bufs = sync.Pool{New: func() any { return new([]byte) }}
 )
 
-func logger(prefix string) *log.Logger {
-	return log.New(os.Stderr, prefix, log.LstdFlags|log.Lmsgprefix)
+// ANSI escapes.
+const (
+	reset = "\x1b[0m"
+	bold  = "\x1b[1m"
+	dim   = "\x1b[2m"
+)
+
+var (
+	labels = [...]string{"ERROR", "WARN", "INFO", "DEBUG"}
+	hues   = [...]string{"\x1b[1;31m", "\x1b[1;33m", "\x1b[1;36m", "\x1b[2;37m"}
+	routes = map[string]string{"direct": "\x1b[32m", "proxy": "\x1b[34m", "reject": "\x1b[31m"}
+	sub    = []byte(" › ")
+	arrow  = []byte(" → ")
+)
+
+// terminal reports whether standard error takes color: a terminal, unless
+// NO_COLOR is set, the terminal is dumb, or a Windows console other than
+// Windows Terminal, which may not take escapes.
+func terminal() bool {
+	fi, err := os.Stderr.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0 &&
+		os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" &&
+		(runtime.GOOS != "windows" || os.Getenv("WT_SESSION") != "")
 }
 
 // Set sets the level by name, "" leaving it at info, before anything logs.
@@ -54,6 +89,84 @@ func (l Level) On() bool { return l <= level }
 
 func (l Level) Printf(format string, a ...any) {
 	if l <= level {
-		out[l].Printf(format, a...)
+		l.printf(format, a...)
 	}
+}
+
+func (l Level) printf(format string, a ...any) {
+	now := time.Now()
+	p := bufs.Get().(*[]byte)
+	b := stamp((*p)[:0], now)
+	pad := "       "[len(labels[l]):]
+	if color {
+		b = append(append(append(append(b, reset...), hues[l]...), labels[l]...), reset...)
+		b = append(b, pad...)
+		q := bufs.Get().(*[]byte)
+		m := fmt.Appendf((*q)[:0], format, a...)
+		b = paint(b, m)
+		*q = m
+		bufs.Put(q)
+	} else {
+		b = fmt.Appendf(append(append(b, labels[l]...), pad...), format, a...)
+	}
+	if b[len(b)-1] != '\n' {
+		b = append(b, '\n')
+	}
+	mu.Lock()
+	out.Write(b)
+	mu.Unlock()
+	if cap(b) <= 64<<10 { // as the log package, not to keep a huge one
+		*p = b
+		bufs.Put(p)
+	}
+}
+
+// stamp appends "2006-01-02 15:04:05  ", dimmed on a terminal.
+func stamp(b []byte, t time.Time) []byte {
+	if color {
+		b = append(b, dim...)
+	}
+	y, mo, d := t.Date()
+	h, mi, s := t.Clock()
+	b = digits(b, y, 4)
+	b = digits(append(b, '-'), int(mo), 2)
+	b = digits(append(b, '-'), d, 2)
+	b = digits(append(b, ' '), h, 2)
+	b = digits(append(b, ':'), mi, 2)
+	b = digits(append(b, ':'), s, 2)
+	return append(b, "  "...)
+}
+
+var pow10 = [...]int{1, 10, 100, 1000}
+
+// digits appends n in w digits, zero-padded.
+func digits(b []byte, n, w int) []byte {
+	for i := range w {
+		b = append(b, byte('0'+n/pow10[w-1-i]%10))
+	}
+	return b
+}
+
+// paint appends message m with its subject bold and its route colored.
+func paint(b, m []byte) []byte {
+	if i := bytes.Index(m, sub); i >= 0 {
+		b = append(append(b, bold...), m[:i]...)
+		b = append(append(append(b, reset+dim...), sub...), reset...)
+		m = m[i+len(sub):]
+	}
+	i := bytes.Index(m, arrow)
+	if i < 0 {
+		return append(b, m...)
+	}
+	b = append(b, m[:i+len(arrow)]...)
+	m = m[i+len(arrow):]
+	n := bytes.IndexByte(m, ':')
+	if n < 0 {
+		n = len(m)
+	}
+	if hue, ok := routes[string(m[:n])]; ok {
+		b = append(append(append(b, hue...), m[:n]...), reset...)
+		m = m[n:]
+	}
+	return append(b, m...)
 }

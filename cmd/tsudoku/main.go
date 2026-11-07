@@ -235,7 +235,7 @@ func run(cfg *config, path string) error {
 	if cfg.HTTPHT {
 		over += "+httpht"
 	}
-	logs.Info.Printf("server on %s, %s, %d users, fallback %s", ln.Addr(), over, len(cfg.Users), cfg.Fallback)
+	logs.Info.Printf("server listening on %s · %s · %d users · fallback %s", ln.Addr(), over, len(cfg.Users), cfg.Fallback)
 	return srv.Serve(ln)
 }
 
@@ -298,6 +298,6 @@ func client(cfg *config) error {
 	} else if !cfg.UDP {
 		over = "tcp"
 	}
-	logs.Info.Printf("client on %s, server %s over %s, %s mode", ln.Addr(), cfg.Server, over, mode)
+	logs.Info.Printf("client listening on %s · server %s over %s · %s mode", ln.Addr(), cfg.Server, over, mode)
 	return cl.Serve(ln)
 }

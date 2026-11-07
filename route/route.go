@@ -185,17 +185,17 @@ func (rt *Router) Start(clients ...*http.Client) {
 		if b, ok := c.get(r.url); ok {
 			l := parse(string(b))
 			r.list.Store(l)
-			logs.Debug.Printf("route: %s: %d rules, cached", r.url, l.size())
+			logs.Debug.Printf("route › %s · %d rules, cached", r.url, l.size())
 		}
 		go func() {
 			for {
 				wait := retry
 				if b, err := fetch(r.url, clients); err != nil {
-					logs.Warn.Printf("route: %s: %v", r.url, err)
+					logs.Warn.Printf("route › %s: %v", r.url, err)
 				} else {
 					l := parse(string(b))
 					r.list.Store(l)
-					logs.Info.Printf("route: %s: %d rules", r.url, l.size())
+					logs.Info.Printf("route › %s · %d rules", r.url, l.size())
 					c.put(r.url, b)
 					wait = refresh
 				}

@@ -123,16 +123,16 @@ func (s *Server) ServeUDP(pc *net.UDPConn) error {
 		go func() {
 			var who string // for the log; "" costs nothing to log
 			if logs.Debug.On() {
-				who = qc.RemoteAddr().String() + " " + p.user.String()
-				logs.Debug.Printf("%s: session over udp", who)
+				who = p.user.String() + " › " + qc.RemoteAddr().String()
+				logs.Debug.Printf("%s · session over udp", who)
 			}
 			for {
 				st, err := qc.AcceptStream(context.Background())
 				if err != nil {
-					logs.Debug.Printf("%s: session ends: %v", who, err)
+					logs.Debug.Printf("%s · session ends: %v", who, err)
 					return
 				}
-				logs.Debug.Printf("%s: udp", who)
+				logs.Debug.Printf("%s · udp", who)
 				d := newStreamDatagrams(st, nil)
 				d.user = p.user
 				go ServeDatagrams(d)
@@ -173,7 +173,7 @@ func (c *Client) quicConn() (*quicConn, error) {
 	c.reached(wayUDP, err)
 	if err == nil {
 		c.quic = qc
-		logs.Debug.Printf("server %s: native UDP session", c.server)
+		logs.Debug.Printf("server %s › native UDP session", c.server)
 	}
 	return qc, err
 }
