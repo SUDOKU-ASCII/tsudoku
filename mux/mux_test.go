@@ -90,6 +90,86 @@ func TestDatagram(t *testing.T) {
 	}
 }
 
+// TestRetire: a client session that heard nothing for a minute takes no
+// new stream, keeps the one it has, and ends once that has, after what
+// it sent arrived.
+func TestRetire(t *testing.T) {
+	c, s := sessions(t)
+	st, _ := c.Open(KindStream, nil)
+	peer, _ := s.Accept()
+	for c.rtt.Load() == 0 { // the first ping is answered
+		time.Sleep(time.Millisecond)
+	}
+	c.lastRecv.Add(-int64(2 * retireAfter))
+	if _, err := c.Open(KindStream, nil); err != ErrClosed {
+		t.Fatal("a retired session opened a stream", err)
+	}
+	peer.CloseWrite()
+	go func() {
+		io.ReadAll(st)
+		st.Write([]byte("last words"))
+		st.Close()
+	}()
+	if got, _ := io.ReadAll(peer); string(got) != "last words" {
+		t.Fatalf("read %q", got)
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("the retired session lives on")
+	}
+	if c.Err() != ErrClosed {
+		t.Fatal(c.Err())
+	}
+}
+
+// TestIdle: a client session that had no stream for a minute ends.
+func TestIdle(t *testing.T) {
+	c, _ := sessions(t)
+	c.check(c.empty + int64(retireAfter) + 1)
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("the idle session lives on")
+	}
+}
+
+// TestSilentPeer: a session at rest is pinged after two minutes, and ends
+// when the ping hears nothing back; a write after a silence pings at once.
+func TestSilentPeer(t *testing.T) {
+	a, b := net.Pipe()
+	go io.Copy(io.Discard, b)
+	sv := Server(a)
+	defer sv.Close()
+	start := sv.lastRecv.Load()
+	sv.check(start + int64(silentPing) - 1)
+	if sv.pinged.Load() != 0 {
+		t.Fatal("pinged a session at rest")
+	}
+	sv.check(start + int64(silentPing) + 1)
+	if sv.pinged.Load() == 0 {
+		t.Fatal("no ping after two minutes")
+	}
+	sv.check(sv.pinged.Load() + int64(pongTimeout) + 1)
+	if sv.Err() != errSilent {
+		t.Fatal("silent peer not found out", sv.Err())
+	}
+
+	c, s := sessions(t)
+	st, _ := c.Open(KindStream, nil)
+	s.Accept()
+	for c.rtt.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	c.lastRecv.Add(-int64(probeAfter) - 1) // ten seconds ago, the
+	c.pinged.Add(-int64(probeAfter) - 1)   // first ping answered
+	p := c.pinged.Load()
+	st.Write([]byte("x"))
+	if c.pinged.Load() == p {
+		t.Fatal("a write after a silence did not ping")
+	}
+}
+
 // BenchmarkStream measures one-way throughput of 4 concurrent streams over
 // loopback TCP, as a proxy session carries them.
 func BenchmarkStream(b *testing.B) {

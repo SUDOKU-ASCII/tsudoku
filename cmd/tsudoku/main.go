@@ -191,7 +191,7 @@ func run(cfg *config, path string) error {
 	if err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", cfg.Listen)
+	ln, err := (&net.ListenConfig{KeepAlive: doh.KeepAlive}).Listen(context.Background(), "tcp", cfg.Listen)
 	if err != nil {
 		return err
 	}

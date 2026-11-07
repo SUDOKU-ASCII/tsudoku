@@ -36,4 +36,5 @@ var (
 	ErrClosed   = errors.New("mux: session closed")
 	ErrReset    = errors.New("mux: stream reset")
 	errProtocol = errors.New("mux: protocol violation")
+	errSilent   = errors.New("mux: no reply from the peer")
 )

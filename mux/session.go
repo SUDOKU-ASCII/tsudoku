@@ -19,8 +19,11 @@ const (
 	maxUrgent     = 1 << 20   // urgent bytes beyond which the peer is abusive
 	acceptBacklog = 256
 	dgramBacklog  = 128
-	pingMin       = 10 * time.Second // pings fall at random in [min, 2*min)
-	idleTimeout   = 6 * pingMin      // silence after which the peer is gone
+	tickMin       = 10 * time.Second // liveness checks fall at random in [min, 2*min)
+	probeAfter    = 10 * time.Second // silence after which a write carries a ping
+	silentPing    = 2 * time.Minute  // silence after which a session is pinged anyway
+	pongTimeout   = 30 * time.Second // after which a ping heard nothing back: the peer is gone
+	retireAfter   = time.Minute      // see Open
 )
 
 // Session multiplexes streams over one connection. Only the client opens
@@ -42,6 +45,8 @@ type Session struct {
 	err     error
 	done    chan struct{}
 	accepts chan *Stream
+	retired bool  // a client session that takes no new streams
+	empty   int64 // unix ns since when it has had no streams
 
 	wmu    sync.Mutex
 	urgent []byte  // control frames and datagrams, sent first
@@ -51,6 +56,9 @@ type Session struct {
 
 	rtt      atomic.Int64 // smoothed round-trip time, ns
 	lastRecv atomic.Int64 // unix ns of the last frame received
+	pinged   atomic.Int64 // unix ns of the last ping, unanswered while after lastRecv
+	busy     atomic.Bool  // a frame other than ping and pong came since the last check
+	closing  atomic.Int64 // the ping on whose pong a retired session ends
 }
 
 func Client(conn io.ReadWriteCloser) *Session { return newSession(conn, true) }
@@ -68,7 +76,8 @@ func newSession(conn io.ReadWriteCloser, client bool) *Session {
 	if !client {
 		s.accepts = make(chan *Stream, acceptBacklog)
 	}
-	s.lastRecv.Store(time.Now().UnixNano())
+	s.empty = time.Now().UnixNano()
+	s.lastRecv.Store(s.empty)
 	go s.readLoop()
 	go s.writeLoop()
 	go s.keepalive()
@@ -77,11 +86,24 @@ func newSession(conn io.ReadWriteCloser, client bool) *Session {
 
 // Open opens a stream of the given kind to addr. It does not wait for the
 // peer: data written right away travels with the open frame.
+//
+// A session that has had no stream, or heard nothing, for a minute is
+// retired: Open fails with ErrClosed, so that new streams go to a new
+// session rather than to a connection that may have died unnoticed, and
+// the session ends once its streams have.
 func (s *Session) Open(kind byte, addr []byte) (*Stream, error) {
+	now := time.Now().UnixNano()
 	s.mu.Lock()
-	if s.err != nil {
+	if s.err != nil || s.retire(now) {
+		err, end := s.err, s.err == nil && len(s.streams) == 0
 		s.mu.Unlock()
-		return nil, s.err
+		if end { // now, while the radio is up anyway
+			s.end()
+		}
+		if err == nil {
+			err = ErrClosed
+		}
+		return nil, err
 	}
 	id := s.nextID
 	s.nextID += 2
@@ -139,7 +161,34 @@ func (s *Session) Err() error {
 func (s *Session) remove(id uint32) {
 	s.mu.Lock()
 	delete(s.streams, id)
+	if len(s.streams) == 0 {
+		s.empty = time.Now().UnixNano()
+	}
+	end := s.retired && len(s.streams) == 0
 	s.mu.Unlock()
+	if end {
+		s.end()
+	}
+}
+
+// retire retires a client session that has had no stream, or heard
+// nothing, for retireAfter, and reports whether it is retired; mu is held.
+func (s *Session) retire(now int64) bool {
+	if s.client && !s.retired && (now-s.lastRecv.Load() > int64(retireAfter) ||
+		len(s.streams) == 0 && now-s.empty > int64(retireAfter)) {
+		s.retired = true
+	}
+	return s.retired
+}
+
+// end ends a retired session without streams on the pong to a last ping:
+// the frames its streams sent as they ended, queued before the ping on an
+// ordered connection, have then arrived. Closing at once could lose them.
+func (s *Session) end() {
+	now := time.Now().UnixNano()
+	if s.closing.CompareAndSwap(0, now) {
+		s.sendPing(now)
+	}
 }
 
 // control queues an urgent frame whose payload is a | b. It never blocks,
@@ -210,6 +259,7 @@ func (s *Session) writeLoop() {
 		case <-s.done:
 			return
 		}
+		s.probe()
 		for buf = s.batch(buf[:0]); len(buf) > 0; buf = s.batch(buf[:0]) {
 			if _, err := s.conn.Write(buf); err != nil {
 				s.fail(err)
@@ -271,13 +321,20 @@ func (s *Session) readLoop() {
 
 // handle processes one frame; p is only valid during the call.
 func (s *Session) handle(typ byte, id uint32, p []byte) error {
+	if typ != framePing && typ != framePong && !s.busy.Load() {
+		s.busy.Store(true)
+	}
 	switch typ {
 	case framePing:
 		s.control(framePong, 0, p, nil)
 		return nil
 	case framePong:
 		if len(p) == 8 {
-			s.sampleRTT(time.Duration(time.Now().UnixNano() - int64(binary.BigEndian.Uint64(p))))
+			t := int64(binary.BigEndian.Uint64(p))
+			s.sampleRTT(time.Duration(time.Now().UnixNano() - t))
+			if t == s.closing.Load() {
+				return ErrClosed
+			}
 		}
 		return nil
 	case frameOpen:
@@ -336,22 +393,62 @@ func (s *Session) sampleRTT(d time.Duration) {
 	s.rtt.Store(int64(d))
 }
 
-// keepalive pings at random intervals, the first one included, so that
-// nothing on the wire is timed by the session start. Pongs measure the
-// round-trip time that window tuning needs. A silent peer ends the session.
+// keepalive checks the session at random intervals, so that nothing on
+// the wire is timed by the session start. It pings only to measure the
+// round-trip time that window tuning needs, while frames come in, and
+// after two minutes of silence; a write after a silence carries a ping
+// too (see probe). So a session at rest keeps no radio awake, while one
+// whose connection died is found out, by a ping that hears nothing back,
+// as soon as anything uses it.
 func (s *Session) keepalive() {
 	for {
 		select {
-		case <-time.After(pingMin + mrand.N(pingMin)):
+		case <-time.After(tickMin + mrand.N(tickMin)):
 		case <-s.done:
 			return
 		}
-		if time.Since(time.Unix(0, s.lastRecv.Load())) > idleTimeout {
-			s.fail(ErrClosed)
-			return
-		}
-		s.control(framePing, 0, binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano())), nil)
+		s.check(time.Now().UnixNano())
 	}
+}
+
+func (s *Session) check(now int64) {
+	recv, pinged := s.lastRecv.Load(), s.pinged.Load()
+	if pinged > recv && now-pinged > int64(pongTimeout) {
+		s.fail(errSilent)
+		return
+	}
+	if s.busy.Swap(false) || now-recv > int64(silentPing) {
+		s.ping(now)
+	}
+	if s.client {
+		s.mu.Lock()
+		end := s.err == nil && s.retire(now) && len(s.streams) == 0
+		s.mu.Unlock()
+		if end {
+			s.end()
+		}
+	}
+}
+
+// probe pings, before a write, if the session has been silent, or never
+// pinged: the first ping times the first round trip.
+func (s *Session) probe() {
+	now := time.Now().UnixNano()
+	if s.pinged.Load() == 0 || now-s.lastRecv.Load() > int64(probeAfter) {
+		s.ping(now)
+	}
+}
+
+// ping pings unless a ping is unanswered: nothing came since it went out.
+func (s *Session) ping(now int64) {
+	if s.pinged.Load() <= s.lastRecv.Load() {
+		s.sendPing(now)
+	}
+}
+
+func (s *Session) sendPing(now int64) {
+	s.pinged.Store(now)
+	s.control(framePing, 0, binary.BigEndian.AppendUint64(nil, uint64(now)), nil)
 }
 
 // addr returns an address of the underlying connection, if it has one.

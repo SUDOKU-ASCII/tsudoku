@@ -68,23 +68,25 @@ func NewClient(server string, hs *session.Client, conns int) *Client {
 // the server, so on a live session this costs no round trip.
 func (c *Client) open(kind byte, a []byte) (*mux.Stream, error) {
 	sl := &c.slots[c.next.Add(1)%uint32(len(c.slots))]
-	sess, err := c.session(sl)
+	sess, err := c.session(sl, nil)
 	if err != nil {
 		return nil, err
 	}
 	st, err := sess.Open(kind, a)
-	if err != nil { // the session died since: redial once
-		if sess, err = c.session(sl); err == nil {
+	if err != nil { // the session ended, or retired, since: replace it once
+		if sess, err = c.session(sl, sess); err == nil {
 			st, err = sess.Open(kind, a)
 		}
 	}
 	return st, err
 }
 
-func (c *Client) session(sl *slot) (*mux.Session, error) {
+// session returns the slot's session, first dialing a new one if there is
+// none, or it has ended, or it is old: a session Open failed on.
+func (c *Client) session(sl *slot, old *mux.Session) (*mux.Session, error) {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
-	if sl.sess != nil {
+	if sl.sess != nil && sl.sess != old {
 		select {
 		case <-sl.sess.Done():
 		default:

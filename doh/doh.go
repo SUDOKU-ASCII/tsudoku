@@ -258,6 +258,11 @@ func (r *Resolver) query(ctx context.Context, s int, host string, t dnsmessage.T
 	return ips, ttl, nil
 }
 
+// KeepAlive is the silence after which a TCP connection is probed, rather
+// than Go's 15 s, which would keep a phone's radio awake: a probe only
+// finds connections whose peer vanished, so it need not be soon.
+const KeepAlive = 5 * time.Minute
+
 // Dial connects to address, resolving its host with r and racing its
 // addresses.
 func (r *Resolver) Dial(ctx context.Context, network, address string) (net.Conn, error) {
@@ -269,7 +274,7 @@ func (r *Resolver) Dial(ctx context.Context, network, address string) (net.Conn,
 	if err != nil {
 		return nil, err
 	}
-	var d net.Dialer
+	d := net.Dialer{KeepAlive: KeepAlive}
 	return race.First(ctx, len(ips), dialStagger, func(ctx context.Context, i int) (net.Conn, error) {
 		return d.DialContext(ctx, network, net.JoinHostPort(ips[i].String(), port))
 	}, func(c net.Conn) { c.Close() })

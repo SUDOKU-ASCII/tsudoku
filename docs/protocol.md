@@ -317,9 +317,27 @@ ends the session.
 - **Datagrams.** dgram frames are unreliable. A sender MAY drop them under
   congestion instead of queueing them, and a receiver MAY drop them when
   its queue is full.
-- **Liveness.** Each side pings at random intervals in `[10 s, 20 s)`,
-  the first one included, and ends the session after 60 s without
-  receiving any frame. Pongs measure round-trip time.
+- **Liveness.** A side MUST answer every ping with a pong. Silence alone
+  does not end a session: a side MAY end one only when a ping of its own
+  has heard nothing back, no frame at all, for 30 s. A side SHOULD NOT
+  ping a session at rest more often than every two minutes, so that a
+  peer on a phone can let its radio sleep. A client MAY end a session
+  that has no streams. Before it does, it SHOULD ping and wait for the
+  pong, so that the frames it sent last have arrived.
+
+  *Informative.* The reference implementation checks each session at
+  random intervals in `[10 s, 20 s)`. It pings at a check while frames
+  other than ping and pong arrive, since pongs measure the round-trip
+  time that window tuning needs. It pings on its first write, and on any
+  write after 10 s of silence, so a dead connection is found out as soon
+  as something uses it. It pings after two minutes of silence, which
+  keeps NAT mappings and finds vanished peers. The client retires a
+  session that has had no stream, or has heard nothing, for a minute.
+  A retired session takes no new streams, so new streams go to a new
+  session rather than to a connection that may have died unnoticed. Once
+  its streams have ended, it ends as above. A session at rest thus sends
+  nothing. TCP keepalives start after five minutes of silence rather than
+  Go's 15 s.
 
 *Informative.* The reference writer gathers each write from control
 frames and datagrams first, then data frames from the streams that have

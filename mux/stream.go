@@ -193,10 +193,10 @@ func (st *Stream) CloseWrite() error {
 	st.werr, st.finSent = errWriteClosed, true
 	done := st.finRecv
 	st.mu.Unlock()
-	if done {
-		st.sess.remove(st.id)
-	}
 	st.sess.control(frameFin, st.id, nil, nil)
+	if done {
+		st.sess.remove(st.id) // after the fin is queued: see Session.end
+	}
 	return nil
 }
 
@@ -213,13 +213,13 @@ func (st *Stream) Close() error {
 	st.end(net.ErrClosed)
 	st.buf, st.dgrams = nil, nil
 	st.mu.Unlock()
-	st.sess.remove(st.id)
 	switch {
 	case !graceful:
 		st.sess.control(frameReset, st.id, nil, nil)
 	case !finSent:
 		st.sess.control(frameFin, st.id, nil, nil)
 	}
+	st.sess.remove(st.id) // after the last frame is queued: see Session.end
 	return nil
 }
 
