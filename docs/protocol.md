@@ -34,6 +34,18 @@ and never waits for the server before sending data (0-RTT). A server that
 cannot verify what it receives never answers itself: it hands the
 connection to a fallback service.
 
+| Phase | Over | Codec | Tables keyed by | Carries |
+|---|---|---|---|---|
+| handshake | TCP, httpht | ASCII | `S` | client hello up, server hello down |
+| handshake | native UDP | ASCII, one datagram each | `S` | client hello up, server hello down |
+| session | TCP, httpht | packed | `c2s` up, `s2c` down | tsumux frames |
+| session | native UDP | datagram | `c2s` up, `s2c` down | UDP framing, carrying QUIC packets |
+
+| Plane | TCP and httpht | Native UDP |
+|---|---|---|
+| control | hellos; tsumux open, fin, reset, window, ping, pong | hellos; QUIC's own frames |
+| data | tsumux data (TCP streams) and dgram (UDP over TCP) | QUIC stream data, one stream per UDP association |
+
 ## Notation
 
 `|` concatenates. `uint16be(x)` and `uint64be(x)` are big-endian. `[a, b)` is
@@ -100,6 +112,13 @@ The result MUST be exactly one grid, and that grid MUST carry a byte. Any
 other input byte is an error. Every byte on the wire is printable ASCII or
 `'\n'`.
 
+| Byte | Meaning |
+|---|---|
+| `0x20..0x3F` | padding |
+| `0x40..0x7E` | hint: value `(b>>4) & 3` at cell `b & 15` |
+| `0x0A` (`'\n'`), `0x7F` | hint `0x7F`: value 3 at cell 15 |
+| any other | error |
+
 ## Packed codec
 
 The packed codec carries each direction of a TCP session after the
@@ -135,6 +154,16 @@ Encoders MUST end every write on a whole group, filling the last group with
 padding. Every write is therefore self-contained on the wire. Encoders
 SHOULD draw padding symbols uniformly from the 768.
 
+| Bits of a group | 0..9 | 10..19 | 20..29 | 30..39 |
+|---|---|---|---|---|
+| symbol | 0 | 1 | 2 | 3 |
+
+| Symbol values, under the epoch's template | Count | Meaning |
+|---|---|---|
+| projections of `Grids[grid[b]]`, `b < 256` | 256 | byte `b` |
+| projections of the spare grids `grid[256..287]` | 32 | padding |
+| values no grid projects to | 736 | padding |
+
 ## Datagram codec
 
 The datagram codec carries native UDP. Every datagram decodes on its own,
@@ -151,6 +180,11 @@ A datagram is one or more whole groups. Its first symbol is the selector:
 the symbol of byte `s` under the base template, with `s` chosen uniformly
 at random by the sender. Every later symbol is data or padding under
 template `sel[s]`, with symbols defined as in the packed codec.
+
+| Symbol | Template | Content |
+|---|---|---|
+| 0 | base | selector: the symbol of byte `s`, `s` random |
+| 1, 2, ... | `sel[s]` | data and padding |
 
 A receiver MUST drop a datagram if any of these holds:
 
@@ -172,11 +206,35 @@ random, and the count never drifts from `r` by more than one pad.
 Randomness comes from a fast non-cryptographic generator seeded from the
 OS; it only selects among choices the peer never needs to reproduce.
 
+| Where | Unit | Amount | Placement |
+|---|---|---|---|
+| hellos, ASCII codec | a byte `0x20..0x3F` | `r` per hint | random, before any hint |
+| hellos, extensions | a padding record | random length; the reference: 0..255 bytes on TCP, at most `min(255, ⌊1400 / (4(1+r))⌋ − 70)` on UDP | in the masked body, under the tag |
+| packed codec (TCP, httpht) | a padding symbol | `r` per data symbol, plus the fill of each write's last group | random |
+| datagram codec (native UDP) | a padding symbol | `r` per data symbol, plus the fill of the last group | random |
+| httpht paths | token padding | 0..15 bytes, random | end of the token |
+
+Nothing rounds lengths to fixed sizes or shapes timing. A native UDP
+datagram is about `1.25 (1 + r)` times as long as the QUIC packet in it,
+plus up to one group.
+
 ## Keys
 
 - `uid = H(u)[:8]`, the first 8 bytes of SHA-256 of the user's raw private
   key. Only the user can compute it.
 - `credential = base64url(uid | U)`, the server's entry for a user.
+
+| Key | Bytes | Held by | Made | Used for |
+|---|---|---|---|---|
+| `s`, `S` | 32 each | server; `S` by clients too | once | handshake DH; `S` keys the ASCII tables and httpht tokens |
+| `u`, `U` | 32 each | user; `U` by the server, in the credential | once | handshake DH |
+| `uid` | 8 | user; the server, in the credential | `H(u)[:8]` | names the user in the client hello, masked |
+| credential | 40 | server | `uid \| U` | the server's entry for a user |
+| `e, E` | 32 each | client | every hello | forward secrecy |
+| `f, F` | 32 each | server | every hello | forward secrecy |
+| `c2s` | 32 | both ends | `key("c2s")`, after the client hello | tables up; datagram and packed templates |
+| `s2c` | 32 | both ends | `key("s2c")`, after the server hello | tables down |
+| `export` | 32 | both ends, native UDP | `HKDF-Expand(ck, "export", 32)` | seed of QUIC's Ed25519 key |
 
 ## Handshake
 
@@ -198,6 +256,11 @@ ASCII string `"tsudoku/1"`.
 its value is any bytes. Receivers MUST ignore unknown types. Senders
 SHOULD add one padding record of random length.
 
+| Type | Name | Value |
+|---|---|---|
+| 0 | padding | any bytes |
+| 1..255 | unassigned | ignored |
+
 **Client hello.** The client generates an ephemeral key pair `e, E`, then:
 
     absorb(E);                k1 = mix(DH(e, S))
@@ -207,6 +270,13 @@ SHOULD add one padding record of random length.
     body' = xor(k2, "body", body);  t1 = tag(k2, body');  absorb(body' | t1)
     c2s   = key("c2s")
     message = E | head | body' | t1
+
+| Field | Bytes | Plaintext | Masked with | Authenticated by |
+|---|---|---|---|---|
+| `E` | 32 | ephemeral public key | none | `t1`, through `h` |
+| `head` | 10 | `uid(8) \| len(body)(2)` | `k1`, from `DH(e, S)` | `t1`, through `h` |
+| `body'` | `len(body)`, 8..1024 | `uint64be(unix_ms) \| extensions` | `k2`, from `DH(e, S)` and `DH(u, S)` | `t1` |
+| `t1` | 16 | `tag(k2, body')` | none | |
 
 **Server checks.** The server reads 42 bytes, then derives `k1` and
 unmasks `head`. It fails the handshake unless:
@@ -226,6 +296,13 @@ unmasks `head`. It fails the handshake unless:
     s2c   = key("s2c")
     message = F | head | ext' | t2
 
+| Field | Bytes | Plaintext | Masked with | Authenticated by |
+|---|---|---|---|---|
+| `F` | 32 | ephemeral public key | none | `t2`, through `h` |
+| `head` | 2 | `len(ext)` | `k3`, from `DH(f, E)` and `DH(f, U)` | `t2`, through `h` |
+| `ext'` | `len(ext)`, 0..1024 | extensions | `k3` | `t2` |
+| `t2` | 16 | `tag(k3, ext')` | none | |
+
 The client requires `len(ext) ≤ 1024` and a valid `t2`. Note that the
 `body'` and `ext'` absorbed above are the masked bytes.
 
@@ -236,7 +313,8 @@ The client requires `len(ext) ≤ 1024` and a valid `t2`. Note that the
 - `c2s` and `s2c` depend on ephemeral DH results: `c2s` on `DH(e, S)`, and
   `s2c` also on `DH(f, E)` and `DH(f, U)`.
 - Fields and lengths are masked, so nothing in a hello is fixed except its
-  alphabet.
+  alphabet. The `uid` travels masked under `k1`, which takes `s` to
+  derive; with a fresh `E` in every hello, it never repeats on the wire.
 
 **Encoding.** The client hello is ASCII encoded with the up table and the
 server hello with the down table. Each is followed directly by that
@@ -283,16 +361,28 @@ tsumux is a sequence of frames:
 `length ≤ 16384`. A larger length is a protocol error. A protocol error
 ends the session.
 
-| type | name   | payload                          |
-|------|--------|----------------------------------|
-| 0x00 | data   | stream bytes                     |
-| 0x01 | open   | kind(1) \| address               |
-| 0x02 | fin    | none: sender writes no more      |
-| 0x03 | reset  | none: stream aborted both ways   |
-| 0x04 | window | uint32be credit increment        |
-| 0x05 | dgram  | one datagram                     |
-| 0x06 | ping   | 8 bytes, echoed in a pong        |
-| 0x07 | pong   | the ping's payload               |
+| Field | Bytes | Value |
+|---|---|---|
+| type | 1 | below |
+| stream id | 4, big endian | the stream; 0 for ping and pong |
+| length | 2, big endian | `≤ 16384` |
+| payload | length | by type |
+
+| type | name | plane | payload |
+|------|--------|---------|----------------------------------|
+| 0x00 | data | data | stream bytes |
+| 0x01 | open | control | kind(1) \| address |
+| 0x02 | fin | control | none: sender writes no more |
+| 0x03 | reset | control | none: stream aborted both ways |
+| 0x04 | window | control | uint32be credit increment |
+| 0x05 | dgram | data | one datagram |
+| 0x06 | ping | control | 8 bytes, echoed in a pong |
+| 0x07 | pong | control | the ping's payload |
+
+| kind | stream | open address | carries |
+|---|---|---|---|
+| 0 | byte stream | target | TCP: data, with flow control |
+| 1 | datagram stream | empty | UDP over TCP: dgram, each an `address \| payload` |
 
 - **Types.** 0x08..0x7F are reserved; receiving one is a protocol error.
   0x80..0xFF are extensions; receivers that do not know one MUST skip it.
@@ -348,6 +438,13 @@ bulk stream thus delays others by at most one write, a stalled stream
 holds only its window, and control frames never wait behind data, so flow
 control cannot deadlock.
 
+| Constant | Value |
+|---|---|
+| largest payload | 16384 bytes |
+| initial credit, each direction of a byte stream | 262144 bytes |
+| silence after a ping of one's own before a side MAY end the session | 30 s |
+| least interval between pings of a session at rest | 2 min |
+
 ## Proxy
 
 Addresses use the SOCKS5 encoding:
@@ -356,6 +453,12 @@ Addresses use the SOCKS5 encoding:
 
 where atyp 1 is IPv4 (4 bytes), 3 is a domain name (a length byte, 1..255,
 then the name) and 4 is IPv6 (16 bytes).
+
+| atyp | host | address bytes |
+|---|---|---|
+| 1 | IPv4, 4 bytes | 7 |
+| 3 | length(1), then a name of 1..255 bytes | 4 + length |
+| 4 | IPv6, 16 bytes | 19 |
 
 - **TCP.** A kind-0 open frame carries the target address. The server dials
   the target and relays bytes both ways.
@@ -404,6 +507,11 @@ SHOULD NOT exceed 1400 bytes.
   numbers its fragmented messages in turn, adding 1 to `id` (mod 2^16)
   for each.
 
+| head | body |
+|---|---|
+| 0 | a whole message |
+| `count<<4 \| index`, `2 ≤ count ≤ 15`, `index < count` | `id(2, big endian) \| piece` |
+
 Senders drop messages that would need more than 15 datagrams. Receivers
 MUST bound how many partial messages they keep. The reference keeps 32:
 when a message `id` begins, it drops the partial message `id − 32`, which
@@ -444,6 +552,16 @@ empty QUIC DATAGRAM frame at random intervals in `[10 s, 20 s)` to keep
 it, and the NATs on its path, alive. A new connection starts with a new
 socket and a new hello.
 
+A native UDP datagram, outermost first:
+
+| Layer | Layout | See |
+|---|---|---|
+| datagram | whole 5-byte groups: selector, then data and padding symbols | Datagram codec |
+| plaintext | `head(1) \| body` | Framing |
+| message | one QUIC packet, whole or in pieces | QUIC |
+| QUIC stream, one per association | `uint16be(length) \| proxy datagram`, repeated | QUIC |
+| proxy datagram | `address \| payload` | Proxy |
+
 ## httpht
 
 httpht carries the TCP byte stream of a session over HTTP requests, so
@@ -469,6 +587,13 @@ by the client configuration and ignored by the server.
 - `kind` is 0 for push and 1 for pull.
 - A request with an invalid token, an unknown kind or another method is
   not httpht's (see Port sharing).
+
+| Token field | Bytes | Value |
+|---|---|---|
+| nonce | 12 | random |
+| masked | 21 | `sid(16) \| kind(1) \| seq(4)`, masked |
+| tag | 8 | `HMAC-SHA256(k, nonce \| masked)[:8]` |
+| padding | 0..15 | random |
 
 Paths are therefore fresh, of random length, and fixed only in the prefix.
 
@@ -497,6 +622,14 @@ exactly those of a TCP session.
     `sid` get `404`.
   - The server ends a connection after 60 s without requests.
   - A client fails its connection on any response other than `200`.
+
+| | push, kind 0 | pull, kind 1 |
+|---|---|---|
+| carries | upstream | downstream |
+| request body | up to 262144 bytes | empty |
+| response | empty `200` once the bytes are accepted | the bytes, streamed, until a random time in `[20 s, 40 s)` |
+| `seq` | from 0; reordered within 16; repeats get `400` | from 0; above every pull accepted, else `404` |
+| in flight | at most 4 | exactly 1 |
 
 A CDN in front of httpht MUST pass streaming responses through without
 buffering them whole. Otherwise downstream latency rises to the pull
