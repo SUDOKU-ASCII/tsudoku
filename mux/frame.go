@@ -32,6 +32,9 @@ const (
 	maxPayload = 16 << 10
 )
 
+// MaxDatagram is the largest datagram a stream carries.
+const MaxDatagram = maxPayload
+
 var (
 	ErrClosed   = errors.New("mux: session closed")
 	ErrReset    = errors.New("mux: stream reset")

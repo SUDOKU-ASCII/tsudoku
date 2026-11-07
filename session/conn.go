@@ -53,9 +53,6 @@ func (c *Conn) Write(p []byte) (int, error) {
 
 func (c *Conn) Read(p []byte) (int, error) {
 	if c.hello != nil {
-		if _, err := c.Write(nil); err != nil { // the hello must go first
-			return 0, err
-		}
 		err := c.hello()
 		c.hello = nil
 		if err != nil {

@@ -119,9 +119,9 @@ func NewClient(serverKey, privateKey string, paddingRate float64) (*Client, erro
 	return &Client{server: s, priv: p, uid: uidOf(p), ss: ss, up: up, down: down, rate: paddingRate}, nil
 }
 
-// Handshake starts a session on conn without blocking. The hello is sent
-// with the first Write (or before the first Read); the server hello is
-// verified by the first Read.
+// Handshake starts a session on conn without blocking. The hello travels
+// with the first Write, so the client speaks first: the server stays silent
+// until then. The server hello is verified by the first Read.
 func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
 	e, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	t := newTranscript(c.server.Bytes())
