@@ -5,47 +5,39 @@ import "errors"
 // Datagram codec (native UDP). A datagram is whole groups of packed symbols
 // and decodes on its own, whatever was lost or reordered before it. Its
 // first symbol is the selector: a plaintext byte s under the direction's
-// base epoch, which picks epoch s of a 256-entry table drawn after it for
-// the rest of the datagram. Padding is placed as in the packed codec and
+// base template, which picks template s of a 256-entry table drawn after it
+// for the rest of the datagram. Like the packed codec's epochs, the base
+// and each table entry are drawn in pairs, so the two directions differ in
+// each. Padding is placed as in the packed codec and
 // ends every datagram on a whole group.
 
 var errDatagram = errors.New("sudoku: bad datagram")
-
-type epoch struct {
-	t    int
-	mask uint16
-}
 
 // Datagrams holds the tables of one direction. It is immutable, so safe
 // for concurrent use.
 type Datagrams struct {
 	grid   [288]uint16 // byte -> grid index; the last 32 grids carry no byte
 	byteOf [289]int16  // grid index -> byte, or -1; 288 stands for no grid
-	base   epoch
-	sel    [256]epoch
+	base   int         // template of the selector
+	sel    [256]int    // selector -> template of the rest
 }
 
-func NewDatagrams(key []byte) *Datagrams {
-	d := &Datagrams{}
-	s := NewStream(key, "tsudoku datagram")
-	for i := range d.byteOf {
-		d.byteOf[i] = -1
+// NewDatagrams returns the tables of direction d.
+func NewDatagrams(k Keys, d Dir) *Datagrams {
+	dg := &Datagrams{grid: k.mapping(d, "tsudoku datagram")}
+	for i := range dg.byteOf {
+		dg.byteOf[i] = -1
 	}
-	for b, g := range s.Perm(288) {
-		d.grid[b] = uint16(g)
-		if b < 256 {
-			d.byteOf[g] = int16(b)
-		}
+	for b, g := range dg.grid[:256] {
+		dg.byteOf[g] = int16(b)
 	}
-	d.base = epoch{s.Intn(len(Templates)), uint16(s.Intn(1024))}
-	for i := range d.sel {
-		d.sel[i] = epoch{s.Intn(len(Templates)), uint16(s.Intn(1024))}
+	ts := k.templates(d, "tsudoku datagram")
+	dg.base = ts.next()
+	for i := range dg.sel {
+		dg.sel[i] = ts.next()
 	}
-	return d
+	return dg
 }
-
-// symbol returns the wire symbol of grid g in epoch e.
-func (e epoch) symbol(g uint16) uint16 { return projected[e.t][g] ^ e.mask }
 
 // DatagramEncoder encodes datagrams of one direction. It is not safe for
 // concurrent use.
@@ -79,15 +71,15 @@ func (e *DatagramEncoder) Append(dst, p []byte) []byte {
 	}
 	var x uint64
 	r, x = r.next()
-	ep := d.sel[byte(x)]
-	put(d.base.symbol(d.grid[byte(x)]))
+	put(projected[d.base][d.grid[byte(x)]])
+	t := d.sel[byte(x)]
 	pad := func() {
 		r, x = r.next()
 		pd = pd.spent(x)
 		if i := (x & 0xffffffff) * 768 >> 32; i < 736 {
-			put(nonGrid[ep.t][i] ^ ep.mask)
+			put(nonGrid[t][i])
 		} else {
-			put(ep.symbol(d.grid[256+i-736]))
+			put(projected[t][d.grid[256+i-736]])
 		}
 	}
 	for _, b := range p {
@@ -95,7 +87,7 @@ func (e *DatagramEncoder) Append(dst, p []byte) []byte {
 			pad()
 		}
 		pd = pd.passed(1)
-		put(ep.symbol(d.grid[b]))
+		put(projected[t][d.grid[b]])
 	}
 	for n != 0 {
 		pad()
@@ -110,18 +102,17 @@ func (d *Datagrams) Decode(dst, src []byte) (int, error) {
 	if len(src) == 0 || len(src)%5 != 0 {
 		return 0, errDatagram
 	}
-	sel := d.byteOf[gridOf[d.base.t][(uint16(src[0])|uint16(src[1]&3)<<8)^d.base.mask]]
+	sel := d.byteOf[gridOf[d.base][uint16(src[0])|uint16(src[1]&3)<<8]]
 	if sel < 0 {
 		return 0, errDatagram
 	}
-	ep := d.sel[sel]
-	tab := &gridOf[ep.t]
+	tab := &gridOf[d.sel[sel]]
 	j, k := 0, 1 // bytes written; symbol within the group, past the selector
 	for ; len(src) > 0; src = src[5:] {
 		x := uint64(src[0]) | uint64(src[1])<<8 | uint64(src[2])<<16 |
 			uint64(src[3])<<24 | uint64(src[4])<<32
 		for ; k < 4; k++ {
-			if b := d.byteOf[tab[uint16(x>>(10*k))&1023^ep.mask]]; b >= 0 {
+			if b := d.byteOf[tab[x>>(10*k)&1023]]; b >= 0 {
 				dst[j] = byte(b)
 				j++
 			}

@@ -67,8 +67,8 @@ func decodeASCII(t *testing.T, d *ASCIIDecoder, w []byte, n int) []byte {
 
 func TestPacked(t *testing.T) {
 	for _, rate := range []float64{0, 0.2, 1} {
-		key := []byte("session")
-		e, d := NewPackedEncoder(key, rate), NewPackedDecoder(key)
+		k := Keys{[]byte("up"), []byte("down")}
+		e, d := NewPackedEncoder(k, Down, rate), NewPackedDecoder(k, Down)
 		var wire, want, got []byte
 		for total := 0; total < 3*EpochSymbols; { // cross several epochs
 			p := randBytes(rand.IntN(3000))
@@ -96,9 +96,27 @@ func TestPacked(t *testing.T) {
 	}
 }
 
+// TestTemplatePairs: the two directions of a session draw the same
+// sequence of template pairs and never use the same template at once.
+func TestTemplatePairs(t *testing.T) {
+	k := Keys{[]byte("up"), []byte("down")}
+	up, down := k.templates(Up, "x"), Keys{Up: k.Up}.templates(Down, "x")
+	seen := make(map[int]bool)
+	for range 10000 {
+		u, d := up.next(), down.next()
+		if u == d {
+			t.Fatal("directions share a template")
+		}
+		seen[u], seen[d] = true, true
+	}
+	if len(seen) != len(Templates) {
+		t.Fatal("templates not all drawn:", len(seen))
+	}
+}
+
 func TestDatagram(t *testing.T) {
 	for _, rate := range []float64{0, 0.2, 1} {
-		d := NewDatagrams([]byte("session"))
+		d := NewDatagrams(Keys{[]byte("up"), []byte("down")}, Down)
 		e := d.NewEncoder(rate)
 		data, syms := 0, 0
 		for range 2000 {
@@ -128,7 +146,7 @@ func randBytes(n int) []byte {
 func BenchmarkPackedEncode(b *testing.B) {
 	for _, rate := range []float64{0, 0.2} {
 		b.Run(rateName(rate), func(b *testing.B) {
-			e, p := NewPackedEncoder([]byte("k"), rate), randBytes(16<<10)
+			e, p := NewPackedEncoder(Keys{Up: []byte("k")}, Up, rate), randBytes(16<<10)
 			buf := make([]byte, 0, 64<<10)
 			b.SetBytes(int64(len(p)))
 			for b.Loop() {
@@ -140,8 +158,8 @@ func BenchmarkPackedEncode(b *testing.B) {
 
 func BenchmarkPackedDecode(b *testing.B) {
 	p := randBytes(16 << 10)
-	w := NewPackedEncoder([]byte("k"), 0).Append(nil, p)
-	d, buf := NewPackedDecoder([]byte("k")), make([]byte, len(w))
+	w := NewPackedEncoder(Keys{Up: []byte("k")}, Up, 0).Append(nil, p)
+	d, buf := NewPackedDecoder(Keys{Up: []byte("k")}, Up), make([]byte, len(w))
 	b.SetBytes(int64(len(p)))
 	for b.Loop() {
 		copy(buf, w)

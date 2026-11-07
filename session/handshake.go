@@ -25,7 +25,8 @@ import (
 //
 // Extensions are type(1) | len(1) | value records; type 0 is padding and
 // unknown types are ignored. The client sends its hello together with its
-// first data and never waits for the server hello (0-RTT).
+// first data and never waits for the server hello (0-RTT); the server
+// likewise sends its hello with its first data.
 
 const (
 	maxBody  = 1024
@@ -129,14 +130,14 @@ func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	sc := newConn(conn, sudoku.NewPackedEncoder(c2s, c.rate))
+	sc := newConn(conn, sudoku.NewPackedEncoder(sudoku.Keys{Up: c2s}, sudoku.Up, c.rate))
 	sc.out = msg
 	sc.hello = func() error {
 		s2c, rest, err := finish(conn)
 		if err != nil {
 			return err
 		}
-		sc.dec = sudoku.NewPackedDecoder(s2c)
+		sc.dec = sudoku.NewPackedDecoder(sudoku.Keys{Up: c2s, Down: s2c}, sudoku.Down)
 		sc.in = rest
 		return nil
 	}
@@ -245,19 +246,20 @@ func NewServer(privateKey string, credentials []string, paddingRate float64) (*S
 	return s, nil
 }
 
-// Handshake reads and verifies a client hello, answers it, and returns the
-// session and the user's UID. On error nothing has been written to conn;
-// callers should then treat conn as a probe and never answer it.
+// Handshake reads and verifies a client hello and returns the session and
+// the user's UID. The server hello travels with the first Write, so the
+// server's first bytes on the wire are timed by its first data, not by the
+// handshake. Handshake itself never writes to conn: on error, callers
+// should treat conn as a probe.
 func (s *Server) Handshake(conn net.Conn) (*Conn, UID, error) {
 	a, err := s.accept(conn, 255)
 	if err != nil {
 		return nil, UID{}, err
 	}
-	if _, err := conn.Write(a.reply); err != nil {
-		return nil, UID{}, err
-	}
-	sc := newConn(conn, sudoku.NewPackedEncoder(a.s2c, s.rate))
-	sc.dec = sudoku.NewPackedDecoder(a.c2s)
+	k := sudoku.Keys{Up: a.c2s, Down: a.s2c}
+	sc := newConn(conn, sudoku.NewPackedEncoder(k, sudoku.Down, s.rate))
+	sc.out = a.reply
+	sc.dec = sudoku.NewPackedDecoder(k, sudoku.Up)
 	sc.in = a.rest
 	return sc, a.uid, nil
 }
