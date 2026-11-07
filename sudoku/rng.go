@@ -17,10 +17,12 @@ func newRNG() rng {
 	return rng(binary.LittleEndian.Uint64(b[:]))
 }
 
-func (r *rng) next() uint64 {
-	*r += 0xa0761d6478bd642f
-	hi, lo := bits.Mul64(uint64(*r), uint64(*r)^0xe7037ed1a0b428db)
-	return hi ^ lo
+// next returns the advanced state and a random value. Passing the state by
+// value lets hot loops keep it in a register.
+func (r rng) next() (rng, uint64) {
+	r += 0xa0761d6478bd642f
+	hi, lo := bits.Mul64(uint64(r), uint64(r)^0xe7037ed1a0b428db)
+	return r, hi ^ lo
 }
 
 // below returns a value in [0, n) from the high half of x (Lemire's

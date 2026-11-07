@@ -59,23 +59,48 @@ func project(g *Grid, t *[5]uint8) uint16 {
 		uint16(g[t[3]])<<6 | uint16(g[t[4]])<<8
 }
 
+// Per-template tables shared by all codecs, so that a new epoch costs a
+// few hundred table reads rather than recomputing projections.
+var (
+	projected [32][288]uint16 // grid index -> symbol, before the mask
+	nonGrid   [32][736]uint16 // symbols no grid projects to, before the mask
+)
+
+func init() {
+	for t := range Templates {
+		var used [1024]bool
+		for g := range Grids {
+			w := project(&Grids[g], &Templates[t])
+			projected[t][g] = w
+			used[w] = true
+		}
+		n := 0
+		for w, u := range used {
+			if !u {
+				nonGrid[t][n] = uint16(w)
+				n++
+			}
+		}
+	}
+}
+
 // epochs yields the per-direction mapping and epoch parameters.
 type epochs struct {
-	grid [256]uint16 // byte -> grid index
+	grid [288]uint16 // byte -> grid index; the last 32 grids carry no byte
 	s    *Stream
 }
 
 func newEpochs(key []byte) epochs {
 	e := epochs{s: NewStream(key, "tsudoku packed")}
-	for b, g := range e.s.Perm(288)[:256] {
-		e.grid[b] = uint16(g)
+	for i, g := range e.s.Perm(288) {
+		e.grid[i] = uint16(g)
 	}
 	return e
 }
 
-// next returns the template and mask of the next epoch.
-func (e *epochs) next() (*[5]uint8, uint16) {
-	t := &Templates[e.s.Intn(len(Templates))]
+// next returns the template index and mask of the next epoch.
+func (e *epochs) next() (int, uint16) {
+	t := e.s.Intn(len(Templates))
 	return t, uint16(e.s.Intn(1024))
 }
 
@@ -89,26 +114,29 @@ type PackedEncoder struct {
 	pd   padder
 }
 
+// NewPackedEncoder returns an encoder that adds paddingRate pads per data
+// symbol on average; the rate is clamped to [0, 1].
 func NewPackedEncoder(key []byte, paddingRate float64) *PackedEncoder {
-	e := &PackedEncoder{ep: newEpochs(key), r: newRNG()}
-	e.pd = newPadder(paddingRate, &e.r)
+	e := &PackedEncoder{ep: newEpochs(key)}
+	var x uint64
+	e.r, x = newRNG().next()
+	e.pd = newPadder(paddingRate, x)
 	e.rotate()
 	return e
 }
 
 func (e *PackedEncoder) rotate() {
 	t, mask := e.ep.next()
-	var data [1024]bool
-	for b, g := range e.ep.grid {
-		w := project(&Grids[g], t) ^ mask
-		e.enc[b] = w
-		data[w] = true
+	p := &projected[t]
+	for b, g := range e.ep.grid[:256] {
+		e.enc[b] = p[g] ^ mask
 	}
-	n := 0
-	for w, d := range data {
-		if !d {
-			e.pool[n] = uint16(w)
-			n++
+	if e.pd.rate > 0 {
+		for i, w := range &nonGrid[t] {
+			e.pool[i] = w ^ mask
+		}
+		for i, g := range e.ep.grid[256:] {
+			e.pool[736+i] = p[g] ^ mask
 		}
 	}
 	e.left = EpochSymbols
@@ -120,21 +148,21 @@ const chunk = 256
 // Append encodes p after dst. The output always ends on a whole group, so
 // every call is self-contained on the wire.
 func (e *PackedEncoder) Append(dst, p []byte) []byte {
-	// Pads never exceed rate x len(p) + 1, plus 3 to align the last group;
-	// 8 spare bytes let each group be stored with one 64-bit write.
-	syms := len(p) + int(int64(len(p))*e.pd.rate>>16) + 4
-	n := len(dst)
+	// Pads due in a call are at most rate x len(p) + 3 (credit carried in
+	// plus the -1 floor), and alignment adds at most 3; 8 spare bytes let
+	// each group be stored with one 64-bit write.
+	syms := len(p) + int(int64(len(p))*e.pd.rate>>16) + 6
+	w := len(dst)
 	dst = slices.Grow(dst, (syms+3)/4*5+8)
 	buf := dst[:cap(dst)]
-	var sym [chunk + 8]uint16
 	pd, r, i := e.pd, e.r, 0
 	if pd.rate == 0 { // no padding: whole groups straight from p
 		left := e.left
 		for ; len(p)-i >= 4; i += 4 {
 			q := p[i : i+4]
-			binary.LittleEndian.PutUint64(buf[n:], uint64(e.enc[q[0]])|uint64(e.enc[q[1]])<<10|
+			binary.LittleEndian.PutUint64(buf[w:], uint64(e.enc[q[0]])|uint64(e.enc[q[1]])<<10|
 				uint64(e.enc[q[2]])<<20|uint64(e.enc[q[3]])<<30)
-			n += 5
+			w += 5
 			if left -= 4; left == 0 {
 				e.rotate()
 				left = EpochSymbols
@@ -142,45 +170,49 @@ func (e *PackedEncoder) Append(dst, p []byte) []byte {
 		}
 		e.left = left
 	}
+	var sym [chunk]uint16
 	for i < len(p) {
-		// Stage symbols: runs of data, each followed by the pad that falls
-		// due after it. Neither chunk nor epoch boundaries are crossed.
-		limit, s := min(chunk, e.left), 0
+		// A pass fills at most limit symbols, so that neither chunk nor
+		// epoch boundaries are crossed. Pads go first, each where it falls
+		// due among the next n data bytes, noting how many precede each.
+		limit, q := min(chunk, e.left), p[i:]
+		var before [chunk]uint8
+		n, m, at := 0, 0, 0 // data bytes and pads in the pass; data passed
 		for {
-			run := min(len(p)-i, limit-s)
-			if pd.rate > 0 {
-				run = min(run, int(max(pd.next-pd.credit+pd.rate-1, 0)/pd.rate))
+			n = min(len(q), limit-m)
+			k := at + min(pd.gap(), n-at)
+			if k >= n && !(n == len(q) && (n+m)%4 != 0) {
+				break // no pad due within the pass, and none needed to align
 			}
-			if run <= 8 && len(p)-i >= 8 { // copy 8 without branching, keep run
-				q, t := p[i:i+8], sym[s:s+8]
-				t[0], t[1], t[2], t[3] = e.enc[q[0]], e.enc[q[1]], e.enc[q[2]], e.enc[q[3]]
-				t[4], t[5], t[6], t[7] = e.enc[q[4]], e.enc[q[5]], e.enc[q[6]], e.enc[q[7]]
-			} else {
-				for j, b := range p[i : i+run] {
-					sym[s+j] = e.enc[b]
-				}
-			}
-			i, s = i+run, s+run
-			pd.credit += int64(run) * pd.rate
-			if s == limit || i == len(p) && s%4 == 0 {
-				break
-			}
-			pd.spend(&r) // the due pad, or alignment once p is used up
-			sym[s] = e.pool[(r.next()&0xffffffff)*768>>32]
-			s++
+			pd, at = pd.passed(k-at), k
+			var x uint64
+			r, x = r.next()
+			pd = pd.spent(x)
+			// k+m < limit <= chunk: the masks only drop bounds checks.
+			sym[(k+m)&(chunk-1)] = e.pool[(x&0xffffffff)*768>>32]
+			before[k&(chunk-1)]++
+			m++
 		}
-		for j := 0; j < s; j += 4 {
+		pd = pd.passed(n - at)
+		// Then the data, each byte shifted past the pads before it.
+		shift := 0
+		for j, b := range q[:n] {
+			shift += int(before[j&(chunk-1)])
+			sym[(j+shift)&(chunk-1)] = e.enc[b]
+		}
+		i += n
+		for j := 0; j < n+m; j += 4 {
 			t := sym[j : j+4]
-			binary.LittleEndian.PutUint64(buf[n:], uint64(t[0])|uint64(t[1])<<10|
+			binary.LittleEndian.PutUint64(buf[w:], uint64(t[0])|uint64(t[1])<<10|
 				uint64(t[2])<<20|uint64(t[3])<<30)
-			n += 5
+			w += 5
 		}
-		if e.left -= s; e.left == 0 {
+		if e.left -= n + m; e.left == 0 {
 			e.rotate()
 		}
 	}
 	e.pd, e.r = pd, r
-	return dst[:n]
+	return dst[:w]
 }
 
 // PackedDecoder decodes one direction. It is not safe for concurrent use.
@@ -201,8 +233,9 @@ func (d *PackedDecoder) rotate() {
 	for i := range d.dec {
 		d.dec[i] = -1
 	}
-	for b, g := range d.ep.grid {
-		d.dec[project(&Grids[g], t)^mask] = int16(b)
+	p := &projected[t]
+	for b, g := range d.ep.grid[:256] {
+		d.dec[p[g]^mask] = int16(b)
 	}
 	d.left = EpochSymbols
 }

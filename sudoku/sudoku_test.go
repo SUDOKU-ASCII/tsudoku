@@ -66,7 +66,7 @@ func decodeASCII(t *testing.T, d *ASCIIDecoder, w []byte, n int) []byte {
 }
 
 func TestPacked(t *testing.T) {
-	for _, rate := range []float64{0, 0.2, 1.5} {
+	for _, rate := range []float64{0, 0.2, 1} {
 		key := []byte("session")
 		e, d := NewPackedEncoder(key, rate), NewPackedDecoder(key)
 		var wire, want, got []byte

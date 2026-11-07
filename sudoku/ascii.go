@@ -111,15 +111,18 @@ type ASCIIEncoder struct {
 }
 
 func (a *ASCII) NewEncoder(paddingRate float64) *ASCIIEncoder {
-	e := &ASCIIEncoder{a: a, r: newRNG()}
-	e.pad = newPadder(paddingRate, &e.r)
+	e := &ASCIIEncoder{a: a}
+	var x uint64
+	e.r, x = newRNG().next()
+	e.pad = newPadder(paddingRate, x)
 	return e
 }
 
 func (e *ASCIIEncoder) Append(dst, p []byte) []byte {
 	for _, b := range p {
 		g := e.a.grid[b]
-		x := e.r.next()
+		var x uint64
+		e.r, x = e.r.next()
 		lo, hi := puzzleStart[g], puzzleStart[g+1]
 		q := puzzles[lo+uint32(below(x, int(hi-lo)))]
 		h := [4]byte{byte(q), byte(q >> 8), byte(q >> 16), byte(q >> 24)}
@@ -129,11 +132,13 @@ func (e *ASCIIEncoder) Append(dst, p []byte) []byte {
 			h[i], h[j] = h[j], h[i]
 		}
 		for _, c := range h {
-			for e.pad.due() {
-				e.pad.spend(&e.r)
-				dst = append(dst, padBase+byte(e.r.next()>>59))
+			for e.pad.gap() == 0 {
+				var x uint64
+				e.r, x = e.r.next()
+				e.pad = e.pad.spent(x)
+				dst = append(dst, padBase+byte(x&31))
 			}
-			e.pad.credit += e.pad.rate
+			e.pad = e.pad.passed(1)
 			dst = append(dst, c)
 		}
 	}
