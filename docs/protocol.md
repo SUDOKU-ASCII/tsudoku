@@ -1,5 +1,7 @@
 # tsudoku protocol, version 1
 
+[中文](protocol.zh_CN.md)
+
 This document is normative. The key words MUST, SHOULD and MAY are used as
 in RFC 2119. Sections marked *informative* describe the reference
 implementation where it makes choices that a peer never needs to reproduce.
