@@ -14,7 +14,9 @@ import (
 const (
 	initialWindow = 256 << 10 // per-stream receive window at open
 	maxWindow     = 16 << 20  // ceiling for window auto-tuning
-	queueLimit    = 32 << 10  // bulk bytes queued before writers wait
+	batchSize     = 64 << 10  // bytes the writer gathers per write
+	dgramQueue    = 64 << 10  // urgent bytes beyond which datagrams drop
+	maxUrgent     = 1 << 20   // urgent bytes beyond which the peer is abusive
 	acceptBacklog = 256
 	dgramBacklog  = 128
 	pingMin       = 10 * time.Second // pings fall at random in [min, 2*min)
@@ -24,6 +26,12 @@ const (
 // Session multiplexes streams over one connection. Only the client opens
 // streams; client stream ids are odd, even ids are reserved for streams the
 // server may open in a later version.
+//
+// One writer goroutine owns the connection's write side. Each write takes
+// the urgent frames (control frames and datagrams) first, then data frames
+// from the streams that have data and credit, one frame per stream in
+// turn. So a bulk stream delays others by at most one batch, and the read
+// loop never blocks on a write.
 type Session struct {
 	conn   io.ReadWriteCloser
 	client bool
@@ -35,11 +43,11 @@ type Session struct {
 	done    chan struct{}
 	accepts chan *Stream
 
-	wmu      sync.Mutex
-	wcond    sync.Cond
-	wbuf     []byte // frames waiting to be written
-	spare    []byte // the other half of the double buffer
-	flushing bool
+	wmu    sync.Mutex
+	urgent []byte  // control frames and datagrams, sent first
+	head   *Stream // streams with data and credit, served in turn,
+	tail   *Stream // linked through Stream.next
+	wake   chan struct{}
 
 	rtt      atomic.Int64 // smoothed round-trip time, ns
 	lastRecv atomic.Int64 // unix ns of the last frame received
@@ -55,13 +63,14 @@ func newSession(conn io.ReadWriteCloser, client bool) *Session {
 		streams: make(map[uint32]*Stream),
 		nextID:  1,
 		done:    make(chan struct{}),
+		wake:    make(chan struct{}, 1),
 	}
 	if !client {
 		s.accepts = make(chan *Stream, acceptBacklog)
 	}
-	s.wcond.L = &s.wmu
 	s.lastRecv.Store(time.Now().UnixNano())
 	go s.readLoop()
+	go s.writeLoop()
 	go s.keepalive()
 	return s
 }
@@ -79,10 +88,7 @@ func (s *Session) Open(kind byte, addr []byte) (*Stream, error) {
 	st := newStream(s, id, kind, nil)
 	s.streams[id] = st
 	s.mu.Unlock()
-	payload := append([]byte{kind}, addr...)
-	if err := s.send(frameOpen, id, payload); err != nil {
-		return nil, err
-	}
+	s.control(frameOpen, id, []byte{kind}, addr)
 	return st, nil
 }
 
@@ -121,9 +127,12 @@ func (s *Session) fail(err error) {
 	close(s.done)
 	s.mu.Unlock()
 	s.conn.Close()
-	s.wmu.Lock()
-	s.wcond.Broadcast()
-	s.wmu.Unlock()
+}
+
+func (s *Session) loadErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
 }
 
 func (s *Session) remove(id uint32) {
@@ -132,83 +141,103 @@ func (s *Session) remove(id uint32) {
 	s.mu.Unlock()
 }
 
-// send queues one frame and writes the queue unless a write is already
-// in progress. Data frames wait while the queue is over its limit; control
-// frames never wait, so flow control cannot deadlock, and datagrams are
-// dropped instead of delayed.
-func (s *Session) send(typ byte, id uint32, payload []byte) error {
+// control queues an urgent frame whose payload is a | b. It never blocks,
+// so the read loop may call it.
+func (s *Session) control(typ byte, id uint32, a, b []byte) {
 	s.wmu.Lock()
-	for typ == frameData && len(s.wbuf) >= queueLimit && s.loadErr() == nil {
-		s.wcond.Wait()
-	}
-	if typ == frameDgram && len(s.wbuf) >= queueLimit {
-		s.wmu.Unlock()
-		return nil
-	}
-	return s.enqueue(typ, id, payload, false)
-}
-
-// enqueue appends a frame with wmu held and releases wmu. Unless another
-// goroutine is already writing, it then writes everything queued, its own
-// frame and any that arrive meanwhile, so one write carries many frames.
-// The read loop passes async: it must never block on a write itself, or two
-// peers that both fill their send buffers would stop reading each other.
-func (s *Session) enqueue(typ byte, id uint32, payload []byte, async bool) error {
-	if err := s.loadErr(); err != nil {
-		s.wmu.Unlock()
-		return err
-	}
-	n := len(s.wbuf)
-	s.wbuf = append(s.wbuf, make([]byte, headerSize)...)
-	putHeader(s.wbuf[n:], typ, id, len(payload))
-	s.wbuf = append(s.wbuf, payload...)
-	if s.flushing {
-		s.wmu.Unlock()
-		return nil
-	}
-	s.flushing = true
-	if async {
-		s.wmu.Unlock()
-		go func() {
-			s.wmu.Lock()
-			s.flush()
-		}()
-		return nil
-	}
-	return s.flush()
-}
-
-// flush writes the queue until it is empty; called and returns with wmu
-// held and released respectively.
-func (s *Session) flush() error {
-	var err error
-	for len(s.wbuf) > 0 && err == nil {
-		buf := s.wbuf
-		s.wbuf = s.spare[:0]
-		s.wcond.Broadcast()
-		s.wmu.Unlock()
-		_, err = s.conn.Write(buf)
-		s.wmu.Lock()
-		s.spare = buf[:0]
-	}
-	s.flushing = false
+	s.urgent = appendFrame(s.urgent, typ, id, a, b)
+	abusive := len(s.urgent) > maxUrgent
 	s.wmu.Unlock()
-	if err != nil {
-		s.fail(err)
+	if abusive { // the peer makes us answer faster than it reads
+		s.fail(errProtocol)
 	}
-	return err
+	notify(s.wake)
 }
 
-// control queues a frame from the read loop.
-func (s *Session) control(typ byte, id uint32, payload []byte) {
+// datagram queues a datagram frame, or drops it, as UDP would, when the
+// urgent queue is already long.
+func (s *Session) datagram(id uint32, p []byte) {
 	s.wmu.Lock()
-	s.enqueue(typ, id, payload, true)
+	if len(s.urgent) < dgramQueue {
+		s.urgent = appendFrame(s.urgent, frameDgram, id, p, nil)
+	}
+	s.wmu.Unlock()
+	notify(s.wake)
 }
 
-func (s *Session) loadErr() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.err
+// schedule puts st in line for the writer unless it is already there.
+func (s *Session) schedule(st *Stream) {
+	s.wmu.Lock()
+	if !st.queued {
+		st.queued = true
+		s.push(st)
+	}
+	s.wmu.Unlock()
+	notify(s.wake)
+}
+
+func (s *Session) push(st *Stream) {
+	if s.tail == nil {
+		s.head = st
+	} else {
+		s.tail.next = st
+	}
+	s.tail = st
+}
+
+func (s *Session) pop() *Stream {
+	st := s.head
+	if s.head = st.next; s.head == nil {
+		s.tail = nil
+	}
+	st.next = nil
+	return st
+}
+
+func appendFrame(b []byte, typ byte, id uint32, p, q []byte) []byte {
+	b = append(b, typ)
+	b = binary.BigEndian.AppendUint32(b, id)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(p)+len(q)))
+	return append(append(b, p...), q...)
+}
+
+func (s *Session) writeLoop() {
+	var buf []byte
+	for {
+		select {
+		case <-s.wake:
+		case <-s.done:
+			return
+		}
+		for buf = s.batch(buf[:0]); len(buf) > 0; buf = s.batch(buf[:0]) {
+			if _, err := s.conn.Write(buf); err != nil {
+				s.fail(err)
+				return
+			}
+		}
+		if cap(buf) > 4*batchSize { // a burst of control frames: let it go
+			buf = nil
+		}
+	}
+}
+
+// batch appends the next write to b: all urgent frames, then up to
+// batchSize bytes of data frames from the ready streams in turn. Data
+// always gets its share, however busy the urgent queue is.
+func (s *Session) batch(b []byte) []byte {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	b = append(b, s.urgent...)
+	s.urgent = s.urgent[:0]
+	for end := len(b) + batchSize; len(b) < end && s.head != nil; {
+		st := s.pop()
+		var more bool
+		b, more = st.take(b)
+		if st.queued = more; more {
+			s.push(st)
+		}
+	}
+	return b
 }
 
 func (s *Session) readLoop() {
@@ -243,7 +272,7 @@ func (s *Session) readLoop() {
 func (s *Session) handle(typ byte, id uint32, p []byte) error {
 	switch typ {
 	case framePing:
-		s.control(framePong, 0, p)
+		s.control(framePong, 0, p, nil)
 		return nil
 	case framePong:
 		if len(p) == 8 {
@@ -306,12 +335,13 @@ func (s *Session) sampleRTT(d time.Duration) {
 	s.rtt.Store(int64(d))
 }
 
-// keepalive pings at random intervals; pongs measure the round-trip time
-// that window tuning needs. A silent peer ends the session.
+// keepalive pings at random intervals, the first one included, so that
+// nothing on the wire is timed by the session start. Pongs measure the
+// round-trip time that window tuning needs. A silent peer ends the session.
 func (s *Session) keepalive() {
-	for wait := time.Duration(0); ; wait = pingMin + mrand.N(pingMin) {
+	for {
 		select {
-		case <-time.After(wait):
+		case <-time.After(pingMin + mrand.N(pingMin)):
 		case <-s.done:
 			return
 		}
@@ -319,10 +349,7 @@ func (s *Session) keepalive() {
 			s.fail(ErrClosed)
 			return
 		}
-		ts := binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano()))
-		if s.send(framePing, 0, ts) != nil {
-			return
-		}
+		s.control(framePing, 0, binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixNano())), nil)
 	}
 }
 

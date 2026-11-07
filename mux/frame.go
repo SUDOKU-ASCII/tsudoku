@@ -2,10 +2,7 @@
 // session. See docs/protocol.md, "tsumux".
 package mux
 
-import (
-	"encoding/binary"
-	"errors"
-)
+import "errors"
 
 // Frame types. Types 0x08..0x7F are reserved and fatal when received;
 // types 0x80..0xFF are extensions that receivers which do not know them
@@ -40,9 +37,3 @@ var (
 	ErrReset    = errors.New("mux: stream reset")
 	errProtocol = errors.New("mux: protocol violation")
 )
-
-func putHeader(b []byte, typ byte, id uint32, n int) {
-	b[0] = typ
-	binary.BigEndian.PutUint32(b[1:], id)
-	binary.BigEndian.PutUint16(b[5:], uint16(n))
-}

@@ -26,6 +26,8 @@ type Stream struct {
 	window  int       // receive window
 	epoch   time.Time // start of the current window-tuning epoch
 	credit  int       // bytes the peer allows us to send
+	out     []byte    // the pending Write's bytes not yet framed
+	taken   int       // bytes of the pending Write framed so far
 	rerr    error     // why reading ended: io.EOF, a reset, a close
 	werr    error     // why writing ended
 	finSent bool
@@ -35,6 +37,10 @@ type Stream struct {
 
 	readable, writable chan struct{} // capacity 1: "something changed"
 	rdl, wdl           deadline
+
+	wlock  sync.Mutex // one Write at a time
+	queued bool       // in the session's ready list; guarded by sess.wmu
+	next   *Stream    // next in that list; guarded by sess.wmu
 }
 
 var errWriteClosed = errors.New("mux: write after CloseWrite")
@@ -85,7 +91,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 			inc := st.consumed(n)
 			st.mu.Unlock()
 			if inc > 0 {
-				st.sess.send(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)))
+				st.sess.control(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)), nil)
 			}
 			return n, nil
 		}
@@ -121,30 +127,60 @@ func (st *Stream) consumed(n int) int {
 	return inc
 }
 
+// Write hands p to the session's writer and returns once all of it is
+// framed, so p is copied once, straight into the outgoing batch.
 func (st *Stream) Write(p []byte) (int, error) {
-	n := 0
-	for n < len(p) {
-		st.mu.Lock()
-		if st.werr != nil {
-			st.mu.Unlock()
-			return n, st.werr
-		}
-		if st.credit == 0 {
-			st.mu.Unlock()
-			if err := st.wait(st.writable, &st.wdl); err != nil {
-				return n, err
-			}
-			continue
-		}
-		k := min(len(p)-n, st.credit, maxPayload)
-		st.credit -= k
+	if len(p) == 0 {
+		return 0, nil
+	}
+	st.wlock.Lock()
+	defer st.wlock.Unlock()
+	st.mu.Lock()
+	if st.werr != nil {
 		st.mu.Unlock()
-		if err := st.sess.send(frameData, st.id, p[n:n+k]); err != nil {
+		return 0, st.werr
+	}
+	st.out, st.taken = p, 0
+	ready := st.credit > 0
+	st.mu.Unlock()
+	if ready {
+		st.sess.schedule(st)
+	}
+	for {
+		err := st.wait(st.writable, &st.wdl)
+		st.mu.Lock()
+		if err == nil {
+			err = st.werr
+		}
+		if len(st.out) == 0 || err != nil {
+			n := st.taken
+			st.out = nil // withdrawn, if the writer has not taken it all
+			st.mu.Unlock()
+			if n == len(p) {
+				err = nil
+			}
 			return n, err
 		}
-		n += k
+		st.mu.Unlock()
 	}
-	return n, nil
+}
+
+// take appends the stream's next data frame to b, for the writer, and
+// reports whether the stream has more to send right away.
+func (st *Stream) take(b []byte) ([]byte, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	n := min(len(st.out), st.credit, maxPayload)
+	if n == 0 {
+		return b, false
+	}
+	b = appendFrame(b, frameData, st.id, st.out[:n], nil)
+	st.out, st.taken, st.credit = st.out[n:], st.taken+n, st.credit-n
+	if len(st.out) == 0 {
+		notify(st.writable)
+		return b, false
+	}
+	return b, st.credit > 0
 }
 
 // CloseWrite sends end-of-stream; the stream stays readable.
@@ -160,7 +196,8 @@ func (st *Stream) CloseWrite() error {
 	if done {
 		st.sess.remove(st.id)
 	}
-	return st.sess.send(frameFin, st.id, nil)
+	st.sess.control(frameFin, st.id, nil, nil)
+	return nil
 }
 
 // Close ends the stream. If the peer had finished writing, the close is
@@ -179,9 +216,9 @@ func (st *Stream) Close() error {
 	st.sess.remove(st.id)
 	switch {
 	case !graceful:
-		return st.sess.send(frameReset, st.id, nil)
+		st.sess.control(frameReset, st.id, nil, nil)
 	case !finSent:
-		return st.sess.send(frameFin, st.id, nil)
+		st.sess.control(frameFin, st.id, nil, nil)
 	}
 	return nil
 }
@@ -194,6 +231,7 @@ func (st *Stream) end(err error) {
 	if st.werr == nil {
 		st.werr = err
 	}
+	st.out = nil // nothing more goes out after a close or reset
 	notify(st.readable)
 	notify(st.writable)
 }
@@ -234,8 +272,11 @@ func (st *Stream) receiveFin() {
 func (st *Stream) addCredit(n int) {
 	st.mu.Lock()
 	st.credit += n
+	pending := len(st.out) > 0
 	st.mu.Unlock()
-	notify(st.writable)
+	if pending {
+		st.sess.schedule(st)
+	}
 }
 
 // abort ends the stream on a reset from the peer.
@@ -249,7 +290,7 @@ func (st *Stream) abort() {
 // refuse resets a stream the session cannot take; called by the read loop.
 func (st *Stream) refuse() {
 	st.abort()
-	st.sess.control(frameReset, st.id, nil)
+	st.sess.control(frameReset, st.id, nil, nil)
 }
 
 func (st *Stream) receiveDgram(p []byte) {
@@ -295,7 +336,8 @@ func (st *Stream) WriteDatagram(p []byte) error {
 	if err != nil {
 		return err
 	}
-	return st.sess.send(frameDgram, st.id, p)
+	st.sess.datagram(st.id, p)
+	return nil
 }
 
 func (st *Stream) LocalAddr() net.Addr  { return st.sess.addr(false) }
