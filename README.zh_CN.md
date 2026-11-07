@@ -1,10 +1,4 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo.zh_CN-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/logo.zh_CN.svg">
-    <img src="assets/logo.zh_CN.png" alt="tsudoku：每个字节，都是一道数独" width="100%">
-  </picture>
-</p>
+![tsudoku：每个字节，都是一道数独](assets/logo.zh_CN.png)
 
 <p align="center"><a href="README.md">English</a> · <a href="docs/protocol.zh_CN.md">协议规范</a></p>
 
