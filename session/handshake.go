@@ -133,11 +133,11 @@ func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
 	sc := newConn(conn, sudoku.NewPackedEncoder(sudoku.Keys{Up: c2s}, sudoku.Up, c.rate))
 	sc.out = msg
 	sc.hello = func() error {
-		s2c, rest, err := finish(conn)
+		t, rest, err := finish(conn)
 		if err != nil {
 			return err
 		}
-		sc.dec = sudoku.NewPackedDecoder(sudoku.Keys{Up: c2s, Down: s2c}, sudoku.Down)
+		sc.dec = sudoku.NewPackedDecoder(sudoku.Keys{Up: c2s, Down: t.key("s2c")}, sudoku.Down)
 		sc.in = rest
 		return nil
 	}
@@ -146,9 +146,10 @@ func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
 
 // hello returns an encoded client hello with at most maxPad padding bytes,
 // the client-to-server key, and finish, which verifies the server hello
-// read from r and returns the server-to-client key and the bytes read past
-// the hello. finish may be retried until it succeeds.
-func (c *Client) hello(maxPad int) (msg, c2s []byte, finish func(r io.Reader) (s2c, rest []byte, err error), err error) {
+// read from r and returns the final transcript, from which the other keys
+// derive, and the bytes read past the hello. finish may be retried until it
+// succeeds.
+func (c *Client) hello(maxPad int) (msg, c2s []byte, finish func(r io.Reader) (t *transcript, rest []byte, err error), err error) {
 	e, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	t := newTranscript(c.server.Bytes())
 	es, err := e.ECDH(c.server)
@@ -170,7 +171,7 @@ func (c *Client) hello(maxPad int) (msg, c2s []byte, finish func(r io.Reader) (s
 	t.absorb(append(body, tag...))
 	msg = append(append(append(msg, head...), body...), tag...)
 
-	finish = func(conn io.Reader) ([]byte, []byte, error) {
+	finish = func(conn io.Reader) (*transcript, []byte, error) {
 		t := *t // a copy: a failed attempt must leave the transcript as it was
 		r := asciiReader{r: conn, d: c.down.NewDecoder()}
 		m := make([]byte, 34)
@@ -203,7 +204,7 @@ func (c *Client) hello(maxPad int) (msg, c2s []byte, finish func(r io.Reader) (s
 			return nil, nil, errAuth
 		}
 		t.absorb(body)
-		return t.key("s2c"), r.rest(), nil
+		return &t, r.rest(), nil
 	}
 	return c.up.NewEncoder(c.rate).Append(nil, msg), t.key("c2s"), finish, nil
 }
@@ -268,6 +269,7 @@ func (s *Server) Handshake(conn net.Conn) (*Conn, UID, error) {
 type accepted struct {
 	reply    []byte // encoded server hello
 	c2s, s2c []byte // keys
+	export   []byte // key for the protocol a native UDP session carries
 	rest     []byte // bytes read past the client hello
 	uid      UID
 }
@@ -334,7 +336,7 @@ func (s *Server) accept(conn io.Reader, maxPad int) (*accepted, error) {
 	t.absorb(append(reply, tag...))
 	msg = append(append(append(msg, head...), reply...), tag...)
 	a.reply = s.down.NewEncoder(s.rate).Append(nil, msg)
-	a.s2c = t.key("s2c")
+	a.s2c, a.export = t.key("s2c"), t.key("export")
 	return a, nil
 }
 

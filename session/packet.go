@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"sync"
-	"time"
 
 	"github.com/SUDOKU-ASCII/tsudoku/sudoku"
 )
@@ -22,8 +21,8 @@ const MaxPacket = 1400
 
 const (
 	maxFrags   = 15
-	maxPending = 32              // messages awaiting fragments
-	fragLife   = 2 * time.Second // after which a partial message is stale
+	maxPending = 32 // messages awaiting fragments
+	maxSpare   = 8  // partial messages kept for reuse
 )
 
 // Packets frames the messages of one native UDP session. Encode is safe
@@ -38,12 +37,16 @@ type Packets struct {
 
 	dec     *sudoku.Datagrams
 	pending map[uint16]*partial
+	spare   []*partial
+	msg     []byte // the message last reassembled
+	secret  []byte
 }
 
+// partial is a message awaiting fragments. Its buffers are reused.
 type partial struct {
-	parts [][]byte
-	left  int
-	born  time.Time
+	parts [maxFrags][]byte
+	have  uint16 // bit i: parts[i] arrived
+	count int
 }
 
 // newPackets returns the packets of a session in direction tx. A client
@@ -93,6 +96,7 @@ func (p *Packets) Encode(msg []byte, send func([]byte) error) error {
 
 // Decode decodes datagram pkt in place. It reports a message when pkt
 // completes one: a datagram may also be garbage, or one fragment of many.
+// The message is valid until the next call.
 func (p *Packets) Decode(pkt []byte) ([]byte, bool) {
 	if p.dec == nil {
 		return nil, false
@@ -111,23 +115,59 @@ func (p *Packets) Decode(pkt []byte) ([]byte, bool) {
 	}
 	id := binary.BigEndian.Uint16(b[1:])
 	m := p.pending[id]
-	if m == nil || len(m.parts) != count || time.Since(m.born) > fragLife {
+	if m == nil || m.count != count {
+		// The sender numbers messages in turn, so by now the one
+		// maxPending before this is lost.
+		p.drop(id - maxPending)
 		if len(p.pending) >= maxPending {
-			clear(p.pending)
+			for id := range p.pending {
+				p.drop(id)
+			}
 		}
-		m = &partial{parts: make([][]byte, count), left: count, born: time.Now()}
+		p.drop(id)
+		m = p.partial(count)
 		p.pending[id] = m
 	}
-	if m.parts[i] != nil {
+	if m.have&(1<<i) != 0 {
 		return nil, false
 	}
-	m.parts[i] = append([]byte(nil), b[3:]...)
-	if m.left--; m.left > 0 {
+	m.parts[i] = append(m.parts[i][:0], b[3:]...)
+	if m.have |= 1 << i; m.have != 1<<count-1 {
 		return nil, false
 	}
-	delete(p.pending, id)
-	return bytes.Join(m.parts, nil), true
+	p.msg = p.msg[:0]
+	for _, part := range m.parts[:count] {
+		p.msg = append(p.msg, part...)
+	}
+	p.drop(id)
+	return p.msg, true
 }
+
+func (p *Packets) partial(count int) *partial {
+	var m *partial
+	if n := len(p.spare); n > 0 {
+		m, p.spare = p.spare[n-1], p.spare[:n-1]
+	} else {
+		m = new(partial)
+	}
+	m.have, m.count = 0, count
+	return m
+}
+
+// drop forgets the partial message id, if any, keeping its buffers.
+func (p *Packets) drop(id uint16) {
+	if m := p.pending[id]; m != nil {
+		delete(p.pending, id)
+		if len(p.spare) < maxSpare {
+			p.spare = append(p.spare, m)
+		}
+	}
+}
+
+// Secret returns a key bound to the whole handshake, with which the
+// protocol the session carries authenticates its ends. A client learns it
+// with the server hello; until then it is nil.
+func (p *Packets) Secret() []byte { return p.secret }
 
 // udpPad is the hello padding bound that keeps hellos within MaxPacket:
 // ASCII takes 4 symbols per byte, and a hello has up to 70 bytes besides.
@@ -146,9 +186,10 @@ func (c *Client) PacketHello() (hello []byte, p *Packets, finish func(pkt []byte
 	}
 	p = newPackets(sudoku.Keys{Up: c2s}, sudoku.Up, c.rate)
 	finish = func(pkt []byte) error {
-		s2c, _, err := fin(bytes.NewReader(pkt))
+		t, _, err := fin(bytes.NewReader(pkt))
 		if err == nil {
-			p.dec = sudoku.NewDatagrams(sudoku.Keys{Up: c2s, Down: s2c}, sudoku.Down)
+			p.secret = t.key("export")
+			p.dec = sudoku.NewDatagrams(sudoku.Keys{Up: c2s, Down: t.key("s2c")}, sudoku.Down)
 		}
 		return err
 	}
@@ -162,5 +203,7 @@ func (s *Server) AcceptPacket(hello []byte) (reply []byte, p *Packets, uid UID, 
 	if err != nil {
 		return nil, nil, UID{}, err
 	}
-	return a.reply, newPackets(sudoku.Keys{Up: a.c2s, Down: a.s2c}, sudoku.Down, s.rate), a.uid, nil
+	p = newPackets(sudoku.Keys{Up: a.c2s, Down: a.s2c}, sudoku.Down, s.rate)
+	p.secret = a.export
+	return a.reply, p, a.uid, nil
 }
