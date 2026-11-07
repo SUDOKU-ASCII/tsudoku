@@ -21,6 +21,7 @@ TCP     client hello (ASCII) | packed c2s ...       one port serves TCP,
 
 UDP     client hello (ASCII, one datagram), then datagram-codec datagrams
         server hello (ASCII, one datagram), then datagram-codec datagrams
+        └ QUIC packets: one stream per UDP association
 
 httpht  the TCP byte stream above, carried by HTTP POST requests
 ```
@@ -257,11 +258,14 @@ ways, so that a probe only ever talks to the fallback.
 
 *Informative.* The reference server fails a handshake at the first byte
 outside the ASCII alphabet (a TLS record at its first byte, an HTTP
-request at its first `'\r'`), when the hello fails to verify, after 3 s
-without input, 30 s in all, or 16 KiB of input. A fallback is
-`host:port` (relayed raw) or an `http://` or `https://` URL; for
-`https://` it wraps probes that do not open with a TLS record in TLS.
-Without a fallback it closes the connection.
+request at its first `'\r'`), when the hello fails to verify, after 1 s
+without a first byte (a client that waits for the server to speak, as
+SMTP or SSH do, hears the fallback's greeting), 3 s without further input,
+30 s in all, or 16 KiB of input. It requires a fallback, so that no server
+answers probes in a way common to all servers. A fallback is `host:port`
+or an `http://` or `https://` URL, which names the same `host:port` (port
+80 or 443 by default); either way the connection is relayed raw, so a
+fallback can be a website, a port forward or the next proxy of a chain.
 
 The packed streams carry tsumux.
 
@@ -342,6 +346,15 @@ The client accepts SOCKS5 (CONNECT and UDP ASSOCIATE, no authentication)
 and HTTP CONNECT on one port. It spreads streams over a small pool of
 sessions.
 
+*Informative.* The reference client routes each connection, and each
+datagram of an association, by its target: reject, direct or proxy. It
+matches domain names against domain rules and IP addresses against IP
+rules, and never resolves a name to route it. A proxied name goes to the
+server unresolved, so the server's resolver answers it, out of reach of
+local DNS tampering; a direct name is resolved by DNS over HTTPS. Thus
+the rules that send a region's domains direct also decide that only those
+are resolved locally.
+
 ## UDP
 
 A server MUST serve TCP and UDP on the same port. A client sends UDP
@@ -355,7 +368,8 @@ streams (UDP over TCP).
    bound is `min(255, ⌊1400 / (4(1+r))⌋ − 70)` padding-record bytes.
 2. The server answers with the ASCII-encoded server hello as one datagram.
 3. Session keys and checks are as for TCP. Datagrams use the datagram codec,
-   keyed with `c2s` and `s2c` respectively.
+   keyed with `c2s` and `s2c` respectively. Both ends also derive
+   `export = HKDF-Expand(ck, "export", 32)`.
 
 **Framing.** Each datagram's plaintext is `head(1) | body`, and datagrams
 SHOULD NOT exceed 1400 bytes.
@@ -363,29 +377,49 @@ SHOULD NOT exceed 1400 bytes.
 - `head = 0`: `body` is one whole message.
 - otherwise `head = count<<4 | index`, with `2 ≤ count ≤ 15` and
   `index < count`, and `body = id(2, big endian) | piece`. A message is the
-  concatenation of the pieces with one sender-chosen `id`, in index order.
+  concatenation of the pieces with one `id`, in index order. A sender
+  numbers its fragmented messages in turn, adding 1 to `id` (mod 2^16)
+  for each.
 
-Receivers SHOULD discard partial messages after 2 s and bound how many they
-keep (the reference keeps 32). Senders drop messages that would need more
-than 15 datagrams.
+Senders drop messages that would need more than 15 datagrams. Receivers
+MUST bound how many partial messages they keep. The reference keeps 32:
+when a message `id` begins, it drops the partial message `id − 32`, which
+is lost by then, and all of them if 32 are still pending. Empty messages
+are ignored.
 
-**Associations.**
+**Session.** One native UDP session is one client socket, so one client
+address.
 
-- One association is one client socket, so one client address, and one
-  session. Messages are proxy datagrams.
-- An empty message is a keepalive. The client sends one at random intervals
-  in `[15 s, 25 s)`, and the server echoes it.
-- The client resends the hello until a valid server hello arrives, waiting
-  1 s and then doubling the wait up to 25 s. Data datagrams MAY follow the
-  first hello at once.
+- The client sends the hello before each datagram until a valid server
+  hello arrives, so whatever retransmits its data also retransmits the
+  hello. Data datagrams MAY follow the first hello at once.
 - The server answers a byte-identical repeat of the accepted hello from the
   same address with the same reply. The replay cache rejects that hello
   from anywhere else.
 - The server drops datagrams from unknown addresses that are not a valid
-  hello, without reply. It ends an association after 60 s without a valid
-  datagram.
-- A client that has received nothing for 60 s starts over with a new socket
-  and a new hello.
+  hello, without reply. It MAY forget an address after 60 s without a
+  valid datagram.
+
+**QUIC.** Each message is one QUIC packet (RFC 9000) of one QUIC
+connection between the client and the server, so lost datagrams are
+resent within a round trip instead of when the application times out.
+
+- TLS 1.3 uses ALPN `"tsudoku"`. The server presents a certificate for
+  the Ed25519 key whose seed is `export`; the client accepts that key
+  alone, so TLS authenticates the same ends as the session, without CAs
+  or names.
+- Each UDP association is one client-opened bidirectional stream, which
+  carries messages `uint16be(length) | proxy datagram`. Either side ends
+  an association by resetting the stream.
+- QUIC packets SHOULD NOT exceed 1452 bytes, so each takes at most two
+  datagrams.
+
+*Informative.* The reference client keeps one QUIC connection, offering
+X25519 alone so that its first flight fits one packet. Its idle timeout
+is 30 s. While the connection carries associations, the client sends an
+empty QUIC DATAGRAM frame at random intervals in `[10 s, 20 s)` to keep
+it, and the NATs on its path, alive. A new connection starts with a new
+socket and a new hello.
 
 ## httpht
 
@@ -444,6 +478,12 @@ exactly those of a TCP session.
 A CDN in front of httpht MUST pass streaming responses through without
 buffering them whole. Otherwise downstream latency rises to the pull
 duration.
+
+*Informative.* The reference client is configured with a URL, whose scheme
+chooses TLS (`https`) or not, whose host is the TLS server name and the
+`Host` header, and whose path is the prefix. It may dial another address
+than the URL's host, such as a preferred IP address of the CDN. Over
+httpht, UDP associations travel as tsumux datagram streams.
 
 ## Versioning
 
