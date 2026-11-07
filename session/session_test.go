@@ -2,7 +2,9 @@ package session
 
 import (
 	"bytes"
+	"crypto/rand"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"testing"
 )
@@ -130,5 +132,60 @@ func TestHandshakeRejects(t *testing.T) {
 		if fresh, _ := NewServer(spriv, []string{cred}, 0); try(fresh, w) == nil {
 			t.Fatalf("tampered byte %d accepted", i)
 		}
+	}
+}
+
+func TestPackets(t *testing.T) {
+	spriv, spub := GenerateKey()
+	upriv, _ := GenerateKey()
+	cred, _ := Credential(upriv)
+	srv, _ := NewServer(spriv, []string{cred}, 0.2)
+	cli, _ := NewClient(spub, upriv, 0.2)
+	hello, cp, finish, err := cli.PacketHello()
+	if err != nil || len(hello) > MaxPacket {
+		t.Fatal(err, len(hello))
+	}
+	reply, sp, _, err := srv.AcceptPacket(hello)
+	if err != nil || len(reply) > MaxPacket {
+		t.Fatal(err, len(reply))
+	}
+	if _, _, _, err := srv.AcceptPacket(hello); err == nil {
+		t.Fatal("replayed hello accepted")
+	}
+	if finish([]byte("garbage")) == nil || finish(reply) != nil {
+		t.Fatal("server hello not verified")
+	}
+
+	// Messages up to many fragments, delivered shuffled with one datagram
+	// lost: every message but the one it belonged to arrives intact.
+	var wire [][]byte
+	want := map[string]bool{}
+	for _, n := range []int{0, 1, 500, 1200, 3000, 8000} {
+		msg := make([]byte, n)
+		rand.Read(msg)
+		want[string(msg)] = true
+		cp.Encode(msg, func(b []byte) error {
+			if len(b) > MaxPacket {
+				t.Fatalf("datagram of %d bytes", len(b))
+			}
+			wire = append(wire, append([]byte(nil), b...))
+			return nil
+		})
+	}
+	mathrand.Shuffle(len(wire), func(i, j int) { wire[i], wire[j] = wire[j], wire[i] })
+	lost := wire[0]
+	for _, b := range wire[1:] {
+		if msg, ok := sp.Decode(b); ok {
+			if !want[string(msg)] {
+				t.Fatal("corrupt message")
+			}
+			delete(want, string(msg))
+		}
+	}
+	if len(want) != 1 {
+		t.Fatalf("%d messages missing", len(want))
+	}
+	if _, ok := sp.Decode(lost); !ok {
+		t.Fatal("late datagram not reassembled")
 	}
 }

@@ -22,9 +22,10 @@ func listen(t *testing.T) net.Listener {
 	return ln
 }
 
-// setup starts echo targets, a server and a client; it returns the client's
-// proxy address and the TCP and UDP echo addresses.
-func setup(t *testing.T) (proxy string, tcpEcho, udpEcho netip.AddrPort) {
+// setup starts echo targets, a server on TCP and UDP, and two clients, one
+// carrying UDP over TCP and one natively; it returns the clients' proxy
+// addresses and the TCP and UDP echo addresses.
+func setup(t *testing.T) (proxy, native string, tcpEcho, udpEcho netip.AddrPort) {
 	echo := listen(t)
 	go func() {
 		for {
@@ -41,7 +42,7 @@ func setup(t *testing.T) (proxy string, tcpEcho, udpEcho netip.AddrPort) {
 	}
 	t.Cleanup(func() { uc.Close() })
 	go func() {
-		b := make([]byte, 2048)
+		b := make([]byte, 8192)
 		for {
 			n, from, err := uc.ReadFromUDPAddrPort(b)
 			if err != nil {
@@ -62,10 +63,21 @@ func setup(t *testing.T) (proxy string, tcpEcho, udpEcho netip.AddrPort) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sln, cln := listen(t), listen(t)
-	go NewServer(hs).Serve(sln)
+	sln, cln, nln := listen(t), listen(t), listen(t)
+	spc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(sln.Addr().(*net.TCPAddr).AddrPort()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { spc.Close() })
+	srv := NewServer(hs)
+	go srv.Serve(sln)
+	go srv.ServeUDP(spc)
 	go NewClient(sln.Addr().String(), hc, 2).Serve(cln)
-	return cln.Addr().String(), echo.Addr().(*net.TCPAddr).AddrPort(), uc.LocalAddr().(*net.UDPAddr).AddrPort()
+	nc := NewClient(sln.Addr().String(), hc, 2)
+	nc.OpenUDP = nc.DialUDP
+	go nc.Serve(nln)
+	return cln.Addr().String(), nln.Addr().String(),
+		echo.Addr().(*net.TCPAddr).AddrPort(), uc.LocalAddr().(*net.UDPAddr).AddrPort()
 }
 
 func socksRequest(t *testing.T, proxy string, cmd byte, a addr) (net.Conn, netip.AddrPort) {
@@ -100,7 +112,7 @@ func echoed(t *testing.T, c net.Conn, r io.Reader, msg []byte) {
 }
 
 func TestProxy(t *testing.T) {
-	proxy, tcpEcho, udpEcho := setup(t)
+	proxy, native, tcpEcho, udpEcho := setup(t)
 	msg := bytes.Repeat([]byte("tsudoku "), 100<<10)
 
 	t.Run("socks", func(t *testing.T) {
@@ -124,23 +136,25 @@ func TestProxy(t *testing.T) {
 		echoed(t, c, r, msg)
 	})
 
-	t.Run("udp", func(t *testing.T) {
-		_, bound := socksRequest(t, proxy, 3, addr{ip: netip.IPv4Unspecified()})
-		uc, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(bound))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer uc.Close()
-		uc.SetDeadline(time.Now().Add(5 * time.Second))
-		head := appendAddr([]byte{0, 0, 0}, addr{ip: udpEcho.Addr(), port: udpEcho.Port()})
-		for i := range 3 {
-			p := append(head, bytes.Repeat([]byte{byte(i)}, 1000)...)
-			uc.Write(p)
-			b := make([]byte, 2048)
-			n, err := uc.Read(b)
-			if err != nil || !bytes.Equal(b[:n], p) {
-				t.Fatalf("udp %d: %v", i, err)
+	for name, proxy := range map[string]string{"uot": proxy, "uou": native} {
+		t.Run(name, func(t *testing.T) {
+			_, bound := socksRequest(t, proxy, 3, addr{ip: netip.IPv4Unspecified()})
+			uc, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(bound))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	})
+			defer uc.Close()
+			uc.SetDeadline(time.Now().Add(5 * time.Second))
+			head := appendAddr([]byte{0, 0, 0}, addr{ip: udpEcho.Addr(), port: udpEcho.Port()})
+			for i, n := range []int{0, 1000, 5000} { // 5000 takes fragments
+				p := append(head, bytes.Repeat([]byte{byte(i)}, n)...)
+				uc.Write(p)
+				b := make([]byte, 8192)
+				n, err := uc.Read(b)
+				if err != nil || !bytes.Equal(b[:n], p) {
+					t.Fatalf("datagram %d: %v", i, err)
+				}
+			}
+		})
+	}
 }

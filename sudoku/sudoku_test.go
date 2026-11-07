@@ -96,6 +96,27 @@ func TestPacked(t *testing.T) {
 	}
 }
 
+func TestDatagram(t *testing.T) {
+	for _, rate := range []float64{0, 0.2, 1} {
+		d := NewDatagrams([]byte("session"))
+		e := d.NewEncoder(rate)
+		data, syms := 0, 0
+		for range 2000 {
+			p := randBytes(rand.IntN(1500))
+			w := e.Append(nil, p)
+			n, err := d.Decode(w, w) // in place
+			if err != nil || !bytes.Equal(w[:n], p) {
+				t.Fatalf("rate %v: round trip mismatch", rate)
+			}
+			data, syms = data+len(p), syms+len(w)/5*4
+		}
+		// Padding beyond the rate is only what alignment forces.
+		if pads := float64(syms-2000-data) / float64(data); pads < rate || pads > rate+0.01 {
+			t.Fatalf("rate %v: padding %v", rate, pads)
+		}
+	}
+}
+
 func randBytes(n int) []byte {
 	p := make([]byte, n)
 	for i := range p {

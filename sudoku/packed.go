@@ -62,21 +62,24 @@ func project(g *Grid, t *[5]uint8) uint16 {
 // Per-template tables shared by all codecs, so that a new epoch costs a
 // few hundred table reads rather than recomputing projections.
 var (
-	projected [32][288]uint16 // grid index -> symbol, before the mask
-	nonGrid   [32][736]uint16 // symbols no grid projects to, before the mask
+	projected [32][288]uint16  // grid index -> symbol, before the mask
+	nonGrid   [32][736]uint16  // symbols no grid projects to, before the mask
+	gridOf    [32][1024]uint16 // symbol before the mask -> grid index, or 288
 )
 
 func init() {
 	for t := range Templates {
-		var used [1024]bool
+		for w := range gridOf[t] {
+			gridOf[t][w] = 288
+		}
 		for g := range Grids {
 			w := project(&Grids[g], &Templates[t])
 			projected[t][g] = w
-			used[w] = true
+			gridOf[t][w] = uint16(g)
 		}
 		n := 0
-		for w, u := range used {
-			if !u {
+		for w, g := range gridOf[t] {
+			if g == 288 {
 				nonGrid[t][n] = uint16(w)
 				n++
 			}

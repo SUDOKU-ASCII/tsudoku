@@ -22,6 +22,7 @@ type config struct {
 	Listen      string   `json:"listen"`
 	PrivateKey  string   `json:"private-key"`
 	PaddingRate float64  `json:"padding-rate"`
+	UDP         bool     `json:"udp"`        // native UDP; off: UDP over TCP
 	Users       []string `json:"users"`      // server: user credentials
 	Server      string   `json:"server"`     // client: server host:port
 	ServerKey   string   `json:"server-key"` // client: server public key
@@ -41,7 +42,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	cfg := config{Conns: 2}
+	cfg := config{UDP: true, Conns: 2}
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		log.Fatal(err)
 	}
@@ -63,11 +64,23 @@ func run(cfg *config) error {
 		if err != nil {
 			return err
 		}
-		return proxy.NewServer(hs).Serve(ln)
+		srv := proxy.NewServer(hs)
+		if cfg.UDP { // on the same port
+			pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(ln.Addr().(*net.TCPAddr).AddrPort()))
+			if err != nil {
+				return err
+			}
+			go func() { log.Fatal(srv.ServeUDP(pc)) }()
+		}
+		return srv.Serve(ln)
 	}
 	hc, err := session.NewClient(cfg.ServerKey, cfg.PrivateKey, cfg.PaddingRate)
 	if err != nil {
 		return err
 	}
-	return proxy.NewClient(cfg.Server, hc, cfg.Conns).Serve(ln)
+	cl := proxy.NewClient(cfg.Server, hc, cfg.Conns)
+	if cfg.UDP {
+		cl.OpenUDP = cl.DialUDP
+	}
+	return cl.Serve(ln)
 }

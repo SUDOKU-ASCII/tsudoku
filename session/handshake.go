@@ -39,13 +39,15 @@ func asciiTables(serverKey []byte) (up, down *sudoku.ASCII) {
 	return sudoku.NewASCII(serverKey, "tsudoku ascii up"), sudoku.NewASCII(serverKey, "tsudoku ascii down")
 }
 
-// extensions returns an extension block holding only random padding.
-func extensions(prefix int) []byte {
-	var n [1]byte
-	rand.Read(n[:])
-	b := make([]byte, prefix+2+int(n[0]))
+// extensions returns an extension block holding only random padding of
+// at most maxPad bytes, after prefix bytes left for the caller.
+func extensions(prefix, maxPad int) []byte {
+	var x [1]byte
+	rand.Read(x[:])
+	n := int(x[0]) % (maxPad + 1)
+	b := make([]byte, prefix+2+n)
 	b[prefix] = 0 // padding
-	b[prefix+1] = n[0]
+	b[prefix+1] = byte(n)
 	return b
 }
 
@@ -123,17 +125,40 @@ func NewClient(serverKey, privateKey string, paddingRate float64) (*Client, erro
 // with the first Write, so the client speaks first: the server stays silent
 // until then. The server hello is verified by the first Read.
 func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
+	msg, c2s, finish, err := c.hello(255)
+	if err != nil {
+		return nil, err
+	}
+	sc := newConn(conn, sudoku.NewPackedEncoder(c2s, c.rate))
+	sc.out = msg
+	sc.hello = func() error {
+		s2c, rest, err := finish(conn)
+		if err != nil {
+			return err
+		}
+		sc.dec = sudoku.NewPackedDecoder(s2c)
+		sc.in = rest
+		return nil
+	}
+	return sc, nil
+}
+
+// hello returns an encoded client hello with at most maxPad padding bytes,
+// the client-to-server key, and finish, which verifies the server hello
+// read from r and returns the server-to-client key and the bytes read past
+// the hello. finish may be retried until it succeeds.
+func (c *Client) hello(maxPad int) (msg, c2s []byte, finish func(r io.Reader) (s2c, rest []byte, err error), err error) {
 	e, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	t := newTranscript(c.server.Bytes())
 	es, err := e.ECDH(c.server)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	msg := e.PublicKey().Bytes()
+	msg = e.PublicKey().Bytes()
 	t.absorb(msg)
 	k := t.mix(es)
 
-	body := extensions(8)
+	body := extensions(8, maxPad)
 	binary.BigEndian.PutUint64(body, uint64(time.Now().UnixMilli()))
 	head := binary.BigEndian.AppendUint16(c.uid[:], uint16(len(body)))
 	xor(k, "head", head)
@@ -144,23 +169,22 @@ func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
 	t.absorb(append(body, tag...))
 	msg = append(append(append(msg, head...), body...), tag...)
 
-	sc := newConn(conn, sudoku.NewPackedEncoder(t.key("c2s"), c.rate))
-	sc.out = c.up.NewEncoder(c.rate).Append(sc.out, msg)
-	sc.hello = func() error {
+	finish = func(conn io.Reader) ([]byte, []byte, error) {
+		t := *t // a copy: a failed attempt must leave the transcript as it was
 		r := asciiReader{r: conn, d: c.down.NewDecoder()}
 		m := make([]byte, 34)
 		if err := r.full(m); err != nil {
-			return err
+			return nil, nil, err
 		}
 		f, err := ecdh.X25519().NewPublicKey(m[:32])
 		if err != nil {
-			return errAuth
+			return nil, nil, errAuth
 		}
 		t.absorb(m[:32])
 		ee, err1 := e.ECDH(f)
 		se, err2 := c.priv.ECDH(f)
 		if err1 != nil || err2 != nil {
-			return errAuth
+			return nil, nil, errAuth
 		}
 		t.mix(ee)
 		k := t.mix(se)
@@ -168,21 +192,19 @@ func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
 		xor(k, "head", m[32:])
 		n := int(binary.BigEndian.Uint16(m[32:]))
 		if n > maxBody {
-			return errAuth
+			return nil, nil, errAuth
 		}
 		body := make([]byte, n+tagSize)
 		if err := r.full(body); err != nil {
-			return err
+			return nil, nil, err
 		}
 		if !hmac.Equal(t.tag(k, body[:n]), body[n:]) {
-			return errAuth
+			return nil, nil, errAuth
 		}
 		t.absorb(body)
-		sc.dec = sudoku.NewPackedDecoder(t.key("s2c"))
-		sc.in = r.rest()
-		return nil
+		return t.key("s2c"), r.rest(), nil
 	}
-	return sc, nil
+	return c.up.NewEncoder(c.rate).Append(nil, msg), t.key("c2s"), finish, nil
 }
 
 type user struct {
@@ -227,18 +249,42 @@ func NewServer(privateKey string, credentials []string, paddingRate float64) (*S
 // session and the user's UID. On error nothing has been written to conn;
 // callers should then treat conn as a probe and never answer it.
 func (s *Server) Handshake(conn net.Conn) (*Conn, UID, error) {
+	a, err := s.accept(conn, 255)
+	if err != nil {
+		return nil, UID{}, err
+	}
+	if _, err := conn.Write(a.reply); err != nil {
+		return nil, UID{}, err
+	}
+	sc := newConn(conn, sudoku.NewPackedEncoder(a.s2c, s.rate))
+	sc.dec = sudoku.NewPackedDecoder(a.c2s)
+	sc.in = a.rest
+	return sc, a.uid, nil
+}
+
+// accepted is a verified client hello and the server hello answering it.
+type accepted struct {
+	reply    []byte // encoded server hello
+	c2s, s2c []byte // keys
+	rest     []byte // bytes read past the client hello
+	uid      UID
+}
+
+// accept reads and verifies a client hello from conn and builds the server
+// hello with at most maxPad padding bytes.
+func (s *Server) accept(conn io.Reader, maxPad int) (*accepted, error) {
 	r := asciiReader{r: conn, d: s.up.NewDecoder()}
 	m := make([]byte, 42)
 	if err := r.full(m); err != nil {
-		return nil, UID{}, err
+		return nil, err
 	}
 	e, err := ecdh.X25519().NewPublicKey(m[:32])
 	if err != nil {
-		return nil, UID{}, errAuth
+		return nil, errAuth
 	}
 	es, err := s.priv.ECDH(e)
 	if err != nil {
-		return nil, UID{}, errAuth
+		return nil, errAuth
 	}
 	t := newTranscript(s.priv.PublicKey().Bytes())
 	t.absorb(m[:32])
@@ -249,37 +295,35 @@ func (s *Server) Handshake(conn net.Conn) (*Conn, UID, error) {
 	u := s.users[UID(head[:8])]
 	n := int(binary.BigEndian.Uint16(head[8:]))
 	if u == nil || n < 8 || n > maxBody {
-		return nil, UID{}, errAuth
+		return nil, errAuth
 	}
 	k = t.mix(u.ss)
 	body := make([]byte, n+tagSize)
 	if err := r.full(body); err != nil {
-		return nil, UID{}, err
+		return nil, err
 	}
 	if !hmac.Equal(t.tag(k, body[:n]), body[n:]) {
-		return nil, UID{}, errAuth
+		return nil, errAuth
 	}
 	t.absorb(body)
 	xor(k, "body", body[:n])
 	sent := time.UnixMilli(int64(binary.BigEndian.Uint64(body)))
 	if d := time.Since(sent); d > maxSkew || d < -maxSkew || s.seen.replayed(m[:16]) {
-		return nil, UID{}, errAuth
+		return nil, errAuth
 	}
-	sc := newConn(conn, nil)
-	sc.dec = sudoku.NewPackedDecoder(t.key("c2s"))
-	sc.in = r.rest()
+	a := &accepted{c2s: t.key("c2s"), rest: r.rest(), uid: u.uid}
 
 	f, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	ee, _ := f.ECDH(e) // e passed es, so it is not low order
 	se, err := f.ECDH(u.pub)
 	if err != nil {
-		return nil, UID{}, errAuth
+		return nil, errAuth
 	}
 	msg := f.PublicKey().Bytes()
 	t.absorb(msg)
 	t.mix(ee)
 	k = t.mix(se)
-	reply := extensions(0)
+	reply := extensions(0, maxPad)
 	head = binary.BigEndian.AppendUint16(nil, uint16(len(reply)))
 	xor(k, "head", head)
 	t.absorb(head)
@@ -287,11 +331,9 @@ func (s *Server) Handshake(conn net.Conn) (*Conn, UID, error) {
 	tag := t.tag(k, reply)
 	t.absorb(append(reply, tag...))
 	msg = append(append(append(msg, head...), reply...), tag...)
-	if _, err := conn.Write(s.down.NewEncoder(s.rate).Append(nil, msg)); err != nil {
-		return nil, UID{}, err
-	}
-	sc.enc = sudoku.NewPackedEncoder(t.key("s2c"), s.rate)
-	return sc, u.uid, nil
+	a.reply = s.down.NewEncoder(s.rate).Append(nil, msg)
+	a.s2c = t.key("s2c")
+	return a, nil
 }
 
 // replayCache remembers client ephemeral keys for as long as their hello
