@@ -188,8 +188,6 @@ type PackedDecoder struct {
 	ep   epochs
 	dec  [1024]int16 // wire symbol -> byte, or -1 for padding
 	left int
-	part [5]byte // partial group carried between calls
-	have int
 }
 
 func NewPackedDecoder(key []byte) *PackedDecoder {
@@ -209,33 +207,15 @@ func (d *PackedDecoder) rotate() {
 	d.left = EpochSymbols
 }
 
-// Append decodes src after dst. Any trailing partial group is kept for the
-// next call.
-func (d *PackedDecoder) Append(dst, src []byte) []byte {
-	dst = slices.Grow(dst, (d.have+len(src))/5*4)
-	if d.have > 0 {
-		c := copy(d.part[d.have:], src)
-		if d.have += c; d.have < 5 {
-			return dst
-		}
-		src = src[c:]
-		d.have = 0
-		dst = dst[:len(dst)+d.decode(dst[len(dst):cap(dst)], d.part[:])]
-	}
-	whole := len(src) / 5 * 5
-	dst = dst[:len(dst)+d.decode(dst[len(dst):cap(dst)], src[:whole])]
-	d.have = copy(d.part[:], src[whole:])
-	return dst
-}
-
-// decode decodes whole groups from src into out and returns the bytes
-// written; out has room for four bytes per group.
-func (d *PackedDecoder) decode(out, src []byte) int {
+// Decode decodes the whole groups of src (len(src) must be a multiple of 5)
+// into dst and returns the number of bytes written. dst may be src itself:
+// output never overtakes input, so decoding in place needs no extra buffer.
+func (d *PackedDecoder) Decode(dst, src []byte) int {
 	dec, left, j := &d.dec, d.left, 0
 	for ; len(src) >= 5; src = src[5:] {
 		x := uint64(src[0]) | uint64(src[1])<<8 | uint64(src[2])<<16 |
 			uint64(src[3])<<24 | uint64(src[4])<<32
-		o := out[j : j+4 : j+4]
+		o := dst[j : j+4 : j+4]
 		// Padding decodes to -1: write anyway, advance only on data.
 		v := dec[x&1023]
 		o[0] = byte(v)

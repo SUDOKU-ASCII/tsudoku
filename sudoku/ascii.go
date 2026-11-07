@@ -89,12 +89,14 @@ type ASCII struct {
 	byteOf [288]int16  // grid index -> byte, or -1
 }
 
-func NewASCII(key []byte) *ASCII {
+// NewASCII derives the mapping from key; label separates independent
+// mappings under one key, such as the two directions.
+func NewASCII(key []byte, label string) *ASCII {
 	a := new(ASCII)
 	for i := range a.byteOf {
 		a.byteOf[i] = -1
 	}
-	for b, g := range NewStream(key, "tsudoku ascii").Perm(288)[:256] {
+	for b, g := range NewStream(key, label).Perm(288)[:256] {
 		a.grid[b] = uint16(g)
 		a.byteOf[g] = int16(b)
 	}

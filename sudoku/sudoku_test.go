@@ -33,7 +33,7 @@ func TestCanonical(t *testing.T) {
 const canonicalDigest = "7185e2729f3a8d3036bbf9dcc0ad123453adc4bd36c607e88f838066d96a9353"
 
 func TestASCII(t *testing.T) {
-	a := NewASCII([]byte("key"))
+	a := NewASCII([]byte("key"), "test")
 	p := randBytes(5000)
 	w := a.NewEncoder(0.3).Append(nil, p)
 	for _, c := range w {
@@ -80,9 +80,10 @@ func TestPacked(t *testing.T) {
 			}
 			total += len(p)
 		}
-		for w := wire; len(w) > 0; {
-			k := min(len(w), 1+rand.IntN(13))
-			got = d.Append(got, w[:k])
+		for w := wire; len(w) > 0; { // in place, uneven whole-group pieces
+			k := min(len(w), 5*(1+rand.IntN(9)))
+			buf := append([]byte(nil), w[:k]...)
+			got = append(got, buf[:d.Decode(buf, buf)]...)
 			w = w[k:]
 		}
 		if !bytes.Equal(got, want) {
@@ -119,10 +120,11 @@ func BenchmarkPackedEncode(b *testing.B) {
 func BenchmarkPackedDecode(b *testing.B) {
 	p := randBytes(16 << 10)
 	w := NewPackedEncoder([]byte("k"), 0).Append(nil, p)
-	d, buf := NewPackedDecoder([]byte("k")), make([]byte, 0, len(p))
+	d, buf := NewPackedDecoder([]byte("k")), make([]byte, len(w))
 	b.SetBytes(int64(len(p)))
 	for b.Loop() {
-		buf = d.Append(buf[:0], w)
+		copy(buf, w)
+		d.Decode(buf, buf)
 	}
 }
 
