@@ -23,21 +23,27 @@ const (
 // Server is an http.Handler and, as a net.Listener, yields the connections
 // its requests carry. It is safe for concurrent use.
 type Server struct {
-	key     []byte
-	mu      sync.Mutex
-	conns   map[[16]byte]*serverConn
-	accepts chan net.Conn
-	done    chan struct{}
-	once    sync.Once
+	key      []byte
+	fallback http.Handler
+	mu       sync.Mutex
+	conns    map[[16]byte]*serverConn
+	accepts  chan net.Conn
+	done     chan struct{}
+	once     sync.Once
 }
 
-// NewServer takes the server public key as configured on clients.
-func NewServer(serverKey string) *Server {
+// NewServer takes the server public key as configured on clients, and
+// the handler of requests that are not httpht's; nil answers them 404.
+func NewServer(serverKey string, fallback http.Handler) *Server {
+	if fallback == nil {
+		fallback = http.NotFoundHandler()
+	}
 	return &Server{
-		key:     deriveKey(serverKey),
-		conns:   make(map[[16]byte]*serverConn),
-		accepts: make(chan net.Conn, backlog),
-		done:    make(chan struct{}),
+		key:      deriveKey(serverKey),
+		fallback: fallback,
+		conns:    make(map[[16]byte]*serverConn),
+		accepts:  make(chan net.Conn, backlog),
+		done:     make(chan struct{}),
 	}
 }
 
@@ -60,7 +66,7 @@ func (s *Server) Addr() net.Addr { return addr("httpht") }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t, ok := parseToken(s.key, path.Base(r.URL.Path))
 	if !ok || r.Method != http.MethodPost {
-		http.NotFound(w, r)
+		s.fallback.ServeHTTP(w, r)
 		return
 	}
 	c := s.conn(t.sid, t.seq == 0 || t.kind == kindPush && t.seq < window)
@@ -74,7 +80,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Type", "application/octet-stream")
 	if t.kind == kindPull {
-		c.pull(w, r.Context(), t.seq)
+		if !c.pull(w, r.Context(), t.seq) {
+			http.NotFound(w, r)
+		}
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(r.Body, maxPush+1))
@@ -123,7 +131,7 @@ type serverConn struct {
 	next   uint32            // seq of the next push in order
 	down   []byte            // downstream bytes not yet pulled
 	spare  []byte
-	pulls  uint32 // seq of the newest pull
+	pulls  uint32 // seq of the newest pull, plus one
 	closed bool
 
 	readable, drained  chan struct{} // up gained or lost bytes
@@ -171,9 +179,14 @@ func (c *serverConn) push(ctx context.Context, seq uint32, b []byte) bool {
 // pull streams the downstream until the pull is superseded, its time is
 // up or the client goes away. It ends only between writes, so that no
 // byte is lost unless the response itself breaks, which ends the conn.
-func (c *serverConn) pull(w http.ResponseWriter, ctx context.Context, seq uint32) {
+// Pulls only move forward: a repeated or late one is refused.
+func (c *serverConn) pull(w http.ResponseWriter, ctx context.Context, seq uint32) bool {
 	c.mu.Lock()
-	c.pulls = seq
+	if seq < c.pulls {
+		c.mu.Unlock()
+		return false
+	}
+	c.pulls = seq + 1
 	c.mu.Unlock()
 	notify(c.pullable) // wake the pull this one replaces
 	w.WriteHeader(http.StatusOK)
@@ -183,10 +196,10 @@ func (c *serverConn) pull(w http.ResponseWriter, ctx context.Context, seq uint32
 	defer end.Stop()
 	for {
 		c.mu.Lock()
-		if c.pulls != seq || c.closed {
+		if c.pulls != seq+1 || c.closed {
 			c.mu.Unlock()
 			notify(c.pullable) // pass the wakeup on to the newer pull
-			return
+			return true
 		}
 		b := c.down
 		if len(b) > 0 {
@@ -201,7 +214,7 @@ func (c *serverConn) pull(w http.ResponseWriter, ctx context.Context, seq uint32
 			}
 			if err != nil {
 				c.Close()
-				return
+				return true
 			}
 			c.mu.Lock()
 			c.spare = b
@@ -211,11 +224,11 @@ func (c *serverConn) pull(w http.ResponseWriter, ctx context.Context, seq uint32
 		select {
 		case <-c.pullable:
 		case <-end.C:
-			return
+			return true
 		case <-ctx.Done():
-			return
+			return true
 		case <-c.done:
-			return
+			return true
 		}
 	}
 }

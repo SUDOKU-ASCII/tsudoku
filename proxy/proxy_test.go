@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 	"time"
@@ -60,6 +61,11 @@ func setup(t *testing.T) env {
 		}
 	}()
 
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "fallback "+r.URL.Path)
+	}))
+	t.Cleanup(web.Close)
+
 	spriv, spub := session.GenerateKey()
 	cpriv, _ := session.GenerateKey()
 	cred, _ := session.Credential(cpriv)
@@ -77,8 +83,13 @@ func setup(t *testing.T) env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { spc.Close() })
-	srv, ht := NewServer(hs), httpht.NewServer(spub)
-	go srv.Serve(SplitHTTP(sln, ht))
+	fb, err := ParseFallback(web.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ht := httpht.NewServer(spub, fb.Handler())
+	srv := NewServer(hs, fb, ht)
+	go srv.Serve(sln)
 	go srv.Serve(ht)
 	go srv.ServeUDP(spc)
 	server := sln.Addr().String()
@@ -138,10 +149,33 @@ func TestProxy(t *testing.T) {
 	t.Run("httpht", func(t *testing.T) {
 		c, _ := socksRequest(t, e.web, 1, addr{ip: tcpEcho.Addr(), port: tcpEcho.Port()})
 		echoed(t, c, c, msg)
-		// Anything else the server answers as a plain web server would.
+	})
+
+	t.Run("fallback", func(t *testing.T) {
+		// Other HTTP requests are served by the fallback, per request.
 		resp, err := http.Post("http://"+e.server+"/any/prefix/x", "text/plain", nil)
-		if err != nil || resp.StatusCode != http.StatusNotFound {
-			t.Fatal(err, resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(b) != "fallback /any/prefix/x" {
+			t.Fatalf("%q", b)
+		}
+		// Anything else is replayed to it raw: here, at once, a request
+		// line the handshake rejects unless it ends in "\r\n".
+		for _, probe := range []string{"\x16\x03\x01", "BREW /x HTTP/1.1"} {
+			c, err := net.Dial("tcp", e.server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.SetDeadline(time.Now().Add(5 * time.Second))
+			io.WriteString(c, probe+"\r\n\r\n")
+			b, _ := io.ReadAll(c)
+			c.Close()
+			if !bytes.HasPrefix(b, []byte("HTTP/1.1 400 Bad Request")) {
+				t.Fatalf("%q: %q", probe, b)
+			}
 		}
 	})
 

@@ -11,7 +11,7 @@ import (
 // TestPushOrder sends a conn's second push before anything else: it must
 // still start the conn, and the bytes must come out in order.
 func TestPushOrder(t *testing.T) {
-	ht := NewServer("key")
+	ht := NewServer("key", nil)
 	srv := httptest.NewServer(ht)
 	defer srv.Close()
 	sid := [16]byte{1}

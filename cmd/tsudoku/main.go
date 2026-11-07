@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 
 	"github.com/SUDOKU-ASCII/tsudoku/httpht"
@@ -27,6 +28,7 @@ type config struct {
 	HTTPHT      bool     `json:"httpht"`     // server: also accept httpht; client: dial over it
 	URL         string   `json:"url"`        // client: httpht URL prefix, e.g. on a CDN
 	Users       []string `json:"users"`      // server: user credentials
+	Fallback    string   `json:"fallback"`   // server: host:port or http(s) URL for probes
 	Server      string   `json:"server"`     // client: server host:port
 	ServerKey   string   `json:"server-key"` // client: server public key
 	Conns       int      `json:"conns"`      // client: sessions in the pool
@@ -67,14 +69,22 @@ func run(cfg *config) error {
 		if err != nil {
 			return err
 		}
-		srv, tcp := proxy.NewServer(hs), net.Listener(ln)
+		fb, err := proxy.ParseFallback(cfg.Fallback)
+		if err != nil {
+			return err
+		}
+		var ht *httpht.Server
+		var web http.Handler
 		if cfg.HTTPHT { // on the same port
 			pub, err := session.PublicKey(cfg.PrivateKey)
 			if err != nil {
 				return err
 			}
-			ht := httpht.NewServer(pub)
-			tcp = proxy.SplitHTTP(ln, ht)
+			ht = httpht.NewServer(pub, fb.Handler())
+			web = ht
+		}
+		srv := proxy.NewServer(hs, fb, web)
+		if ht != nil {
 			go srv.Serve(ht)
 		}
 		if cfg.UDP { // on the same port
@@ -84,7 +94,7 @@ func run(cfg *config) error {
 			}
 			go func() { log.Fatal(srv.ServeUDP(pc)) }()
 		}
-		return srv.Serve(tcp)
+		return srv.Serve(ln)
 	}
 	hc, err := session.NewClient(cfg.ServerKey, cfg.PrivateKey, cfg.PaddingRate)
 	if err != nil {

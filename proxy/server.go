@@ -1,10 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"io"
-	"math/rand/v2"
 	"net"
+	"net/http"
 	"net/netip"
 	"time"
 
@@ -12,21 +13,27 @@ import (
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
 
-const (
-	dialTimeout = 10 * time.Second
-	// The server's handshake deadline is drawn from [probeMin, probeMax).
-	probeMin = 10 * time.Second
-	probeMax = 40 * time.Second
-)
+const dialTimeout = 10 * time.Second
 
 // Server accepts sessions and connects their streams to the targets.
 type Server struct {
-	hs     *session.Server
-	dialer net.Dialer
+	hs       *session.Server
+	dialer   net.Dialer
+	fallback *Fallback
+	web      conns // HTTP connections, when served
 }
 
-func NewServer(hs *session.Server) *Server {
-	return &Server{hs: hs, dialer: net.Dialer{Timeout: dialTimeout}}
+// NewServer returns a server whose failed connections go to fallback, nil
+// for none. If web is not nil, connections that fail as an HTTP request
+// are served by web instead, as by a web server on the same port; this is
+// how httpht arrives, and web passes other requests on to the fallback.
+func NewServer(hs *session.Server, fallback *Fallback, web http.Handler) *Server {
+	s := &Server{hs: hs, dialer: net.Dialer{Timeout: dialTimeout}, fallback: fallback}
+	if web != nil {
+		s.web = make(conns)
+		go (&http.Server{Handler: web, IdleTimeout: 2 * time.Minute, ErrorLog: quiet}).Serve(s.web)
+	}
+	return s
 }
 
 // Serve accepts connections on ln until ln fails.
@@ -41,16 +48,18 @@ func (s *Server) Serve(ln net.Listener) error {
 }
 
 func (s *Server) serveConn(c net.Conn) {
-	c.SetReadDeadline(time.Now().Add(probeMin + rand.N(probeMax-probeMin)))
-	sc, _, err := s.hs.Handshake(c)
+	p := &probe{Conn: c, start: time.Now()}
+	sc, _, err := s.hs.Handshake(p)
 	if err != nil {
-		// Whatever was wrong, behave like a silent service: swallow input
-		// until the random deadline, then close without a byte sent.
-		io.Copy(io.Discard, c)
-		c.Close()
+		if s.web != nil && isHTTP(p.sent) {
+			c.SetReadDeadline(time.Time{})
+			s.web <- &replayed{c, io.MultiReader(bytes.NewReader(p.sent), c)}
+			return
+		}
+		s.fallback.serve(c, p.sent, &s.dialer)
 		return
 	}
-	c.SetReadDeadline(time.Time{})
+	p.pass()
 	sess := mux.Server(sc)
 	for {
 		st, err := sess.Accept()

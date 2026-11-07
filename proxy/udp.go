@@ -26,6 +26,11 @@ const (
 
 var errIdle = errors.New("proxy: association idle")
 
+// packets recycles the buffers of datagrams queued to associations.
+var packets = sync.Pool{New: func() any { return new([session.MaxPacket]byte) }}
+
+func recycle(b []byte) { packets.Put((*[session.MaxPacket]byte)(b[:session.MaxPacket])) }
+
 // ServeUDP serves native UDP sessions on pc until pc fails. Datagrams that
 // are neither from a known address nor a valid hello get no reply.
 func (s *Server) ServeUDP(pc *net.UDPConn) error {
@@ -61,10 +66,12 @@ func (s *Server) ServeUDP(pc *net.UDPConn) error {
 			}()
 		case bytes.Equal(pkt, u.hello): // the server hello was lost
 			pc.WriteToUDPAddrPort(u.reply, from)
-		default:
+		case len(pkt) <= session.MaxPacket: // larger ones no client sends
+			b := packets.Get().(*[session.MaxPacket]byte)
 			select {
-			case u.in <- bytes.Clone(pkt):
+			case u.in <- b[:copy(b[:], pkt)]:
 			default: // backlog full: drop, as UDP would
+				packets.Put(b)
 			}
 		}
 	}
@@ -77,24 +84,33 @@ type udpPeer struct {
 	p            *session.Packets
 	hello, reply []byte
 	in           chan []byte
+	held         []byte // the packet of the last message returned
 	idle         *time.Timer
 	done         chan struct{}
 	once         sync.Once
 }
 
+// ReadDatagram returns the next message; it is valid until the next call.
 func (u *udpPeer) ReadDatagram() ([]byte, error) {
+	if u.held != nil {
+		recycle(u.held)
+		u.held = nil
+	}
 	for {
 		select {
 		case pkt := <-u.in:
 			msg, ok := u.p.Decode(pkt)
-			if !ok {
-				continue
+			if ok {
+				u.idle.Reset(udpIdle)
 			}
-			u.idle.Reset(udpIdle)
-			if len(msg) > 0 {
+			if ok && len(msg) > 0 {
+				u.held = pkt
 				return msg, nil
 			}
-			u.WriteDatagram(nil)
+			recycle(pkt)
+			if ok {
+				u.WriteDatagram(nil)
+			}
 		case <-u.idle.C:
 			return nil, errIdle
 		case <-u.done:
