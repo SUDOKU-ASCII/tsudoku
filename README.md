@@ -25,8 +25,8 @@ The protocol is specified in [docs/protocol.md](docs/protocol.md).
   waits for the server to send first; it relays it to a configured fallback
   service.
 - One port serves TCP; native UDP, as QUIC streams inside sudoku
-  datagrams; and httpht, which carries sessions in HTTP requests and can
-  pass through a CDN.
+  datagrams, with BBR congestion control; and httpht, which carries
+  sessions in HTTP requests and can pass through a CDN.
 - Tables are derived per session and per direction. The two directions
   never use the same template, and the template changes every 16384
   symbols.
@@ -38,7 +38,8 @@ The protocol is specified in [docs/protocol.md](docs/protocol.md).
 - The client routes in `pac`, `global` or `direct` mode, with the China
   lists by default and DNS over HTTPS for direct traffic. Configurations
   can be shared as links.
-- Pure Go, a single binary, two dependencies (quic-go and x/net).
+- Pure Go, a single binary. Dependencies: sagernet/quic-go, BBR from
+  sing-quic, and x/net.
 
 ## How it works
 
@@ -364,3 +365,12 @@ plane is not encrypted: the session keys only select the sudoku tables,
 which hide structure but are no cipher. Use end-to-end encryption, such as
 HTTPS to the target. See the threat model in
 [docs/protocol.md](docs/protocol.md#threat-model).
+
+## License
+
+Copyright (C) 2026 saba
+
+tsudoku is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version. See [LICENSE](LICENSE).

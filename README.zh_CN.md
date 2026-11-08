@@ -18,8 +18,8 @@ QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
   加重放缓存）、0-RTT，首个请求随握手一并发送。字段与长度均经过掩码。
 - 服务端不回应无法验证的连接，也不回应等待服务端先发送的连接，而是将其
   转发给配置的 fallback 服务。
-- 一个端口同时提供 TCP；原生 UDP，即数独数据报中的 QUIC 流；以及
-  httpht，以 HTTP 请求承载会话，可经过 CDN。
+- 一个端口同时提供 TCP；原生 UDP，即数独数据报中的 QUIC 流，使用 BBR
+  拥塞控制；以及 httpht，以 HTTP 请求承载会话，可经过 CDN。
 - 码表按会话、按方向生成。上下行从不使用同一模板，模板每 16384 个符号
   更换一次。
 - tsumux 在一个会话上复用多条流。空闲的会话不发送任何数据。
@@ -27,7 +27,8 @@ QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
   不能用于冒充用户。
 - 客户端支持 `pac`、`global`、`direct` 三种分流模式，默认使用中国大陆
   列表，直连流量经 DNS over HTTPS 解析。配置可以链接形式分享。
-- 纯 Go 实现，单一可执行文件，两个依赖（quic-go 与 x/net）。
+- 纯 Go 实现，单一可执行文件。依赖：sagernet/quic-go、sing-quic 的 BBR
+  与 x/net。
 
 ## 原理
 
@@ -317,3 +318,11 @@ tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=false#name
 握手认证双方且前向安全，但数据面不加密：会话密钥只选择数独表，它隐藏结构
 却不是密码。请使用端到端加密，例如到目标的 HTTPS。详见
 [docs/protocol.zh_CN.md](docs/protocol.zh_CN.md#威胁模型) 中的威胁模型。
+
+## 许可证
+
+Copyright (C) 2026 saba
+
+tsudoku 是自由软件：你可以依据自由软件基金会发布的 GNU 通用公共许可证
+第 3 版，或（由你选择）任何更新的版本，再分发和/或修改它。见
+[LICENSE](LICENSE)。

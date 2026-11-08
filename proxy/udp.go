@@ -22,17 +22,26 @@ import (
 // from an authenticated session.
 
 // socket is what quic-go may use of a *net.UDPConn besides reads and
-// writes: deadlines, buffer sizes and the DF bit. Leaving out ReadMsgUDP
-// and WriteMsgUDP keeps quic-go to ReadFrom and WriteTo.
+// writes. Given SyscallConn, quic-go would read and write the file
+// descriptor itself, past ReadFrom and WriteTo; without it, it leaves the
+// socket buffers alone, so sized sets them.
 type socket interface {
 	Close() error
 	LocalAddr() net.Addr
 	SetDeadline(time.Time) error
 	SetReadDeadline(time.Time) error
 	SetWriteDeadline(time.Time) error
-	SetReadBuffer(int) error
-	SetWriteBuffer(int) error
-	SyscallConn() (syscall.RawConn, error)
+}
+
+// udpBuffer is the socket buffer size quic-go asks for.
+const udpBuffer = 8 << 20
+
+// sized raises the buffers of c towards udpBuffer, as far as the system
+// allows.
+func sized(c *net.UDPConn) *net.UDPConn {
+	c.SetReadBuffer(udpBuffer)
+	c.SetWriteBuffer(udpBuffer)
+	return c
 }
 
 // udpServer is the server's sessions on one socket, one per client address.
@@ -58,7 +67,7 @@ type udpPeer struct {
 }
 
 func newUDPServer(pc *net.UDPConn, hs *session.Server, us *users.Users) *udpServer {
-	return &udpServer{socket: pc, pc: pc, hs: hs, users: us, peers: make(map[netip.AddrPort]*udpPeer), swept: time.Now()}
+	return &udpServer{socket: pc, pc: sized(pc), hs: hs, users: us, peers: make(map[netip.AddrPort]*udpPeer), swept: time.Now()}
 }
 
 func (s *udpServer) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -172,7 +181,7 @@ func dialLink(hs *session.Client, server netip.AddrPort) (*udpLink, error) {
 		conn.Close()
 		return nil, err
 	}
-	return &udpLink{socket: conn, conn: conn, server: ra, hello: hello, p: p, finish: finish}, nil
+	return &udpLink{socket: conn, conn: sized(conn), server: ra, hello: hello, p: p, finish: finish}, nil
 }
 
 func (l *udpLink) ReadFrom(b []byte) (int, net.Addr, error) {

@@ -550,7 +550,9 @@ X25519 alone so that its first flight fits one packet. Its idle timeout
 is 30 s. While the connection carries associations, the client sends an
 empty QUIC DATAGRAM frame at random intervals in `[10 s, 20 s)` to keep
 it, and the NATs on its path, alive. A new connection starts with a new
-socket and a new hello.
+socket and a new hello. Both ends use BBR congestion control: on a long
+path with random loss, a loss-based controller such as Reno keeps a small
+fraction of the bandwidth.
 
 A native UDP datagram, outermost first:
 

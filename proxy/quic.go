@@ -18,7 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/sagernet/quic-go"
+	bbr "github.com/sagernet/sing-quic/congestion_meta2"
 
 	"github.com/SUDOKU-ASCII/tsudoku/internal/logs"
 	"github.com/SUDOKU-ASCII/tsudoku/mux"
@@ -44,6 +45,12 @@ var quicConfig = &quic.Config{
 	MaxIncomingStreams:      1 << 10,
 	MaxIncomingUniStreams:   -1,
 	EnableDatagrams:         true, // for keepalives
+}
+
+// useBBR replaces quic-go's Reno with BBR on qc: on a long path with
+// random loss, Reno keeps a small fraction of the bandwidth.
+func useBBR(qc *quic.Conn) {
+	qc.SetCongestionControl(bbr.NewBbrSenderWithProfile(qc.InitialPacketSize(), bbr.ProfileStandard))
 }
 
 var (
@@ -120,6 +127,7 @@ func (s *Server) ServeUDP(pc *net.UDPConn) error {
 			qc.CloseWithError(0, "")
 			continue
 		}
+		useBBR(qc)
 		go func() {
 			var who string // for the log; "" costs nothing to log
 			if logs.Debug.On() {
@@ -203,6 +211,7 @@ func (c *Client) dialQUIC() (*quicConn, error) {
 		l.Close()
 		return nil, err
 	}
+	useBBR(conn)
 	qc := &quicConn{Conn: conn}
 	go qc.keepalive(tr, l)
 	return qc, nil
