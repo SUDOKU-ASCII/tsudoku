@@ -158,14 +158,16 @@ func TestSilentPeer(t *testing.T) {
 	c, s := sessions(t)
 	st, _ := c.Open(KindStream, nil)
 	s.Accept()
-	for c.rtt.Load() == 0 {
-		time.Sleep(time.Millisecond)
+	for c.rtt.Load() == 0 || s.rtt.Load() == 0 { // both first pings answered:
+		time.Sleep(time.Millisecond) // nothing more comes in
 	}
-	c.lastRecv.Add(-int64(probeAfter) - 1) // ten seconds ago, the
-	c.pinged.Add(-int64(probeAfter) - 1)   // first ping answered
-	p := c.pinged.Load()
-	st.Write([]byte("x"))
-	if c.pinged.Load() == p {
-		t.Fatal("a write after a silence did not ping")
+	c.lastRecv.Add(-int64(probeAfter) - 1)    // ten seconds ago, the
+	p := c.pinged.Add(-int64(probeAfter) - 1) // first ping answered
+	st.Write([]byte("x"))                     // the write loop pings, after Write returns
+	for i := 0; c.pinged.Load() == p; i++ {
+		if i == 1000 {
+			t.Fatal("a write after a silence did not ping")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
