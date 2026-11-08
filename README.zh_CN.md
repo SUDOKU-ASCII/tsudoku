@@ -104,7 +104,7 @@ credential:  …   用户凭据填入服务端的 users
     {"alias": "bob", "key": "用户凭据", "blocked": true}
   ],
   "fallback": "www.example.com:443",
-  "httpht": true
+  "httpht": {"enable": true}
 }
 ```
 
@@ -115,7 +115,7 @@ credential:  …   用户凭据填入服务端的 users
 | `users` | | 用户，见用户 |
 | `fallback` | 必填 | 握手失败的连接交给谁 |
 | `udp` | `true` | 在同一端口提供原生 UDP |
-| `httpht` | `false` | 在同一端口提供 httpht |
+| `httpht.enable` | `false` | 在同一端口提供 httpht |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
 | `log` | `info` | `error`、`warn`、`info` 或 `debug`，见日志 |
 
@@ -169,13 +169,13 @@ fallback，如同反向代理。
 
 | 字段 | 默认 | |
 |---|---|---|
-| `server` | | 服务端 `host:port`，或 `url` 实际拨号的地址 |
+| `server` | | 服务端 `host:port`，或 `httpht.host` 实际拨号的地址 |
 | `server-key` | | 服务端公钥；有它即为客户端配置 |
 | `private-key` | | 用户私钥 |
 | `listen` | `127.0.0.1:1080` | SOCKS5（TCP 与 UDP）和 HTTP 代理，同一端口 |
 | `udp` | `true` | 原生 UDP；`false`：UDP 走 TCP 会话 |
-| `url` | | 经 httpht 连接此 URL；隐含 `httpht` |
-| `httpht` | `false` | 经 httpht 连接 `http://server` |
+| `httpht.enable` | `false` | 经 httpht 连接 |
+| `httpht.host` | `http://server` | httpht 的 URL 前缀 |
 | `conns` | `2` | 连接池中的会话数 |
 | `mode` | `pac` | `pac`、`global` 或 `direct` |
 | `rules` | 中国大陆列表 | 见分流 |
@@ -187,15 +187,15 @@ fallback，如同反向代理。
 
 ```json
 {
-  "url": "https://cdn.example.com/any/prefix",
+  "httpht": {"enable": true, "host": "https://cdn.example.com:443/any/prefix"},
   "server": "104.16.1.1:443",
   "server-key": "…",
   "private-key": "…"
 }
 ```
 
-`https` 即开启 TLS。URL 的 host 是 TLS SNI 和 `Host` 头，路径是自选前缀。
-`server` 若填写，则是实际拨号的地址，例如 CDN 优选 IP；否则用 URL 的 host。
+`host` 是一个 URL，`https` 即开启 TLS。其 host 是 TLS SNI 和 `Host` 头，
+路径是自选前缀。`server` 若填写，则是实际拨号的地址，例如 CDN 优选 IP；否则用 URL 的 host。
 走 httpht 时 UDP 也经会话承载。CDN 必须流式转发响应，不能整体缓冲。
 
 ### 分流

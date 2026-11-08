@@ -36,23 +36,27 @@ import (
 
 // config is the configuration of either end: a client has a server-key.
 type config struct {
-	Listen      string  `json:"listen,omitempty"`
-	PrivateKey  string  `json:"private-key,omitempty"`
-	PaddingRate float64 `json:"padding-rate,omitempty"`
-	UDP         bool    `json:"udp"`              // native UDP; off: UDP over TCP
-	HTTPHT      bool    `json:"httpht,omitempty"` // server: also accept httpht; client: connect over it
-	Log         string  `json:"log,omitempty"`    // error, warn, info or debug; absent: info
+	Listen      string       `json:"listen,omitempty"`
+	PrivateKey  string       `json:"private-key,omitempty"`
+	PaddingRate float64      `json:"padding-rate,omitempty"`
+	UDP         bool         `json:"udp"`             // native UDP; off: UDP over TCP
+	HTTPHT      httphtConfig `json:"httpht,omitzero"` // server: also accept httpht; client: connect over it
+	Log         string       `json:"log,omitempty"`   // error, warn, info or debug; absent: info
 
 	Users    []users.Config `json:"users,omitempty"`    // server
 	Fallback string         `json:"fallback,omitempty"` // server: host:port or http(s) URL for probes
 
-	Server    string   `json:"server,omitempty"`     // client: server host:port, or where to reach url
+	Server    string   `json:"server,omitempty"`     // client: server host:port, or where to reach httpht.host
 	ServerKey string   `json:"server-key,omitempty"` // client: server public key
-	URL       string   `json:"url,omitempty"`        // client: httpht URL prefix; implies httpht
 	Conns     int      `json:"conns,omitempty"`      // client: sessions in the pool
 	Mode      string   `json:"mode,omitempty"`       // client: pac, global or direct
 	Rules     []string `json:"rules,omitempty"`      // client: lists and rules; absent: route.Default
 	DNS       []string `json:"dns,omitempty"`        // client: DoH servers; absent: doh.Servers
+}
+
+type httphtConfig struct {
+	Enable bool   `json:"enable,omitempty"`
+	Host   string `json:"host,omitempty"` // client: URL prefix; absent: http://server
 }
 
 func defaults() config { return config{UDP: true, Conns: 2} }
@@ -197,7 +201,7 @@ func run(cfg *config, path string) error {
 	}
 	var ht *httpht.Server
 	var web http.Handler
-	if cfg.HTTPHT { // on the same port
+	if cfg.HTTPHT.Enable { // on the same port
 		pub, err := session.PublicKey(cfg.PrivateKey)
 		if err != nil {
 			return err
@@ -232,7 +236,7 @@ func run(cfg *config, path string) error {
 	if cfg.UDP {
 		over += "+udp"
 	}
-	if cfg.HTTPHT {
+	if cfg.HTTPHT.Enable {
 		over += "+httpht"
 	}
 	logs.Info.Printf("server listening on %s · %s · %d users · fallback %s", ln.Addr(), over, len(cfg.Users), cfg.Fallback)
@@ -240,14 +244,12 @@ func run(cfg *config, path string) error {
 }
 
 func client(cfg *config) error {
-	if cfg.URL != "" {
-		cfg.HTTPHT = true
+	ht := &cfg.HTTPHT
+	if ht.Enable && ht.Host == "" {
+		ht.Host = "http://" + cfg.Server
 	}
-	if cfg.HTTPHT && cfg.URL == "" {
-		cfg.URL = "http://" + cfg.Server
-	}
-	if cfg.Server == "" && cfg.URL != "" {
-		u, err := url.Parse(cfg.URL)
+	if ht.Enable && cfg.Server == "" {
+		u, err := url.Parse(ht.Host)
 		if err != nil {
 			return err
 		}
@@ -275,9 +277,9 @@ func client(cfg *config) error {
 	dns := doh.New(cfg.DNS)
 	cl := proxy.NewClient(cfg.Server, hc, cfg.Conns)
 	cl.Router, cl.DNS = rt, dns
-	if cfg.HTTPHT {
+	if ht.Enable {
 		// UDP goes over the session too, as UDP over TCP.
-		cl.Dial = httpht.NewDialer(cfg.URL, cfg.ServerKey, func(ctx context.Context, network, _ string) (net.Conn, error) {
+		cl.Dial = httpht.NewDialer(ht.Host, cfg.ServerKey, func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return dns.Dial(ctx, network, cfg.Server)
 		}).Dial
 	} else if cfg.UDP {
@@ -293,8 +295,8 @@ func client(cfg *config) error {
 	if mode == "" {
 		mode = "pac"
 	}
-	if cfg.HTTPHT {
-		over = cfg.URL
+	if ht.Enable {
+		over = ht.Host
 	} else if !cfg.UDP {
 		over = "tcp"
 	}

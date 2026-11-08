@@ -122,7 +122,7 @@ credential:  …   the user's goes into the server's users
     {"alias": "bob", "key": "USER-CREDENTIAL", "blocked": true}
   ],
   "fallback": "www.example.com:443",
-  "httpht": true
+  "httpht": {"enable": true}
 }
 ```
 
@@ -133,7 +133,7 @@ credential:  …   the user's goes into the server's users
 | `users` | | users, see Users |
 | `fallback` | required | where connections that fail the handshake go |
 | `udp` | `true` | serve native UDP on the same port |
-| `httpht` | `false` | serve httpht on the same port |
+| `httpht.enable` | `false` | serve httpht on the same port |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
 | `log` | `info` | `error`, `warn`, `info` or `debug`, see Logs |
 
@@ -193,13 +193,13 @@ one, as by a reverse proxy.
 
 | field | default | |
 |---|---|---|
-| `server` | | server `host:port`, or the address to dial for `url` |
+| `server` | | server `host:port`, or the address to dial for `httpht.host` |
 | `server-key` | | server public key; makes the configuration a client's |
 | `private-key` | | user private key |
 | `listen` | `127.0.0.1:1080` | SOCKS5 (TCP and UDP) and HTTP proxy, one port |
 | `udp` | `true` | native UDP; `false`: UDP over the TCP session |
-| `url` | | connect over httpht at this URL; implies `httpht` |
-| `httpht` | `false` | connect over httpht at `http://server` |
+| `httpht.enable` | `false` | connect over httpht |
+| `httpht.host` | `http://server` | httpht URL prefix |
 | `conns` | `2` | sessions in the pool |
 | `mode` | `pac` | `pac`, `global` or `direct` |
 | `rules` | China lists | see Routing |
@@ -211,18 +211,18 @@ one, as by a reverse proxy.
 
 ```json
 {
-  "url": "https://cdn.example.com/any/prefix",
+  "httpht": {"enable": true, "host": "https://cdn.example.com:443/any/prefix"},
   "server": "104.16.1.1:443",
   "server-key": "…",
   "private-key": "…"
 }
 ```
 
-`https` turns TLS on. The URL's host is the TLS server name and the `Host`
-header, and its path is a prefix of your choice. `server`, if given, is
-the address actually dialed, such as a preferred IP address of the CDN;
-otherwise it is the URL's host. Over httpht, UDP goes over the session as
-well. The CDN must stream responses rather than buffer them.
+`host` is a URL; `https` turns TLS on. Its host is the TLS server name and
+the `Host` header, and its path is a prefix of your choice. `server`, if
+given, is the address actually dialed, such as a preferred IP address of
+the CDN; otherwise it is the URL's host. Over httpht, UDP goes over the
+session as well. The CDN must stream responses rather than buffer them.
 
 ### Routing
 
