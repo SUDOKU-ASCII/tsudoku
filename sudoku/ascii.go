@@ -37,34 +37,67 @@ var (
 	puzzleStart [289]uint32
 )
 
+// puzzleCount is len(puzzles), so that init allocates them once.
+const puzzleCount = 25728
+
 func init() {
 	for g, grid := range Grids {
 		for c, v := range grid {
 			hintGrids[c<<2|int(v)][g>>6] |= 1 << (g & 63)
 		}
 	}
+	// Renaming the values of a grid gives a grid, and keeps the cells any
+	// two grids agree on: the cells that tell a grid apart are those of its
+	// class up to renaming. So 12 classes are searched rather than 288
+	// grids, each keyed by its grid renamed to begin 0, 1, 2, 3.
+	quads := make(map[Grid][]uint16, 12)
+	puzzles = make([]uint32, 0, puzzleCount)
 	for g, grid := range Grids {
+		var name [4]uint8
+		for i, v := range grid[:4] {
+			name[v] = uint8(i)
+		}
+		var key Grid
+		for c, v := range grid {
+			key[c] = name[v]
+		}
+		qs, ok := quads[key]
+		if !ok {
+			qs = quadsOf(&grid)
+			quads[key] = qs
+		}
 		puzzleStart[g] = uint32(len(puzzles))
-		for a := uint8(0); a < 16; a++ {
-			for b := a + 1; b < 16; b++ {
-				for c := b + 1; c < 16; c++ {
-					for d := c + 1; d < 16; d++ {
-						s := hintGrids[a<<2|grid[a]]
-						for _, x := range [3]uint8{b, c, d} {
-							s = s.and(&hintGrids[x<<2|grid[x]])
-						}
-						if s.count() == 1 {
-							puzzles = append(puzzles, uint32(hintByte(a, grid[a]))|
-								uint32(hintByte(b, grid[b]))<<8|
-								uint32(hintByte(c, grid[c]))<<16|
-								uint32(hintByte(d, grid[d]))<<24)
-						}
+		for _, q := range qs {
+			var p uint32
+			for i := range 4 {
+				c := uint8(q >> (4 * i) & 15)
+				p |= uint32(hintByte(c, grid[c])) << (8 * i)
+			}
+			puzzles = append(puzzles, p)
+		}
+	}
+	puzzleStart[288] = uint32(len(puzzles))
+}
+
+// quadsOf returns the cells a < b < c < d, as a | b<<4 | c<<8 | d<<12 in
+// ascending order, whose values tell grid apart from every other grid.
+func quadsOf(grid *Grid) (qs []uint16) {
+	for a := uint8(0); a < 16; a++ {
+		for b := a + 1; b < 16; b++ {
+			for c := b + 1; c < 16; c++ {
+				for d := c + 1; d < 16; d++ {
+					s := hintGrids[a<<2|grid[a]]
+					for _, x := range [3]uint8{b, c, d} {
+						s = s.and(&hintGrids[x<<2|grid[x]])
+					}
+					if s.count() == 1 {
+						qs = append(qs, uint16(a)|uint16(b)<<4|uint16(c)<<8|uint16(d)<<12)
 					}
 				}
 			}
 		}
 	}
-	puzzleStart[288] = uint32(len(puzzles))
+	return qs
 }
 
 func (s gridSet) and(t *gridSet) gridSet {

@@ -25,35 +25,18 @@ import (
 // EpochSymbols is the number of symbols, padding included, per epoch.
 const EpochSymbols = 1 << 14
 
-// Templates lists the 32 universal 5-cell templates in lexicographic order.
-var Templates = universalTemplates()
-
-func universalTemplates() (ts [][5]uint8) {
-	var c [5]uint8
-	var pick func(k int, from uint8)
-	pick = func(k int, from uint8) {
-		if k == 5 {
-			var seen [1024]bool
-			n := 0
-			for i := range Grids {
-				w := project(&Grids[i], &c)
-				if !seen[w] {
-					seen[w] = true
-					n++
-				}
-			}
-			if n == len(Grids) {
-				ts = append(ts, c)
-			}
-			return
-		}
-		for x := from; x < 16; x++ {
-			c[k] = x
-			pick(k+1, x+1)
-		}
-	}
-	pick(0, 0)
-	return ts
+// Templates lists the 32 universal 5-cell templates in lexicographic order:
+// every 5-cell set, in increasing cells, whose projection tells all 288
+// grids apart.
+var Templates = [32][5]uint8{
+	{0, 1, 4, 10, 15}, {0, 1, 4, 11, 14}, {0, 1, 5, 10, 15}, {0, 1, 5, 11, 14},
+	{0, 4, 5, 10, 15}, {0, 4, 5, 11, 14}, {0, 5, 10, 11, 14}, {0, 5, 10, 11, 15},
+	{0, 5, 10, 14, 15}, {0, 5, 11, 14, 15}, {1, 4, 5, 10, 15}, {1, 4, 5, 11, 14},
+	{1, 4, 10, 11, 14}, {1, 4, 10, 11, 15}, {1, 4, 10, 14, 15}, {1, 4, 11, 14, 15},
+	{2, 3, 6, 8, 13}, {2, 3, 6, 9, 12}, {2, 3, 7, 8, 13}, {2, 3, 7, 9, 12},
+	{2, 6, 7, 8, 13}, {2, 6, 7, 9, 12}, {2, 7, 8, 9, 12}, {2, 7, 8, 9, 13},
+	{2, 7, 8, 12, 13}, {2, 7, 9, 12, 13}, {3, 6, 7, 8, 13}, {3, 6, 7, 9, 12},
+	{3, 6, 8, 9, 12}, {3, 6, 8, 9, 13}, {3, 6, 8, 12, 13}, {3, 6, 9, 12, 13},
 }
 
 func project(g *Grid, t *[5]uint8) uint16 {
