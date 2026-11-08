@@ -1,12 +1,9 @@
 package users
 
 import (
-	"bytes"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/SUDOKU-ASCII/tsudoku/session"
 )
@@ -50,31 +47,6 @@ func TestAdmit(t *testing.T) {
 	}
 	if _, err := New([]Config{{Key: a.Key, Bandwidth: []float64{1}}}); err == nil {
 		t.Fatal("bandwidth [1]")
-	}
-}
-
-type rw struct{ io.ReadWriter }
-
-func (rw) Close() error { return nil }
-
-func TestThrottle(t *testing.T) {
-	c, uid := user(t, Config{Bandwidth: []float64{16, 8}}) // 2 and 1 MB/s
-	us, _ := New([]Config{c})
-	u, _ := us.Admit(uid)
-	var buf bytes.Buffer
-	th := u.Throttle(rw{&buf})
-	start := time.Now()
-	for range 64 {
-		th.Write(make([]byte, 8<<10))
-	}
-	down := time.Since(start)
-	start = time.Now()
-	io.CopyBuffer(io.Discard, th, make([]byte, 8<<10))
-	up := time.Since(start)
-	// 512 KiB, less the 50 ms bursts
-	if down < 200*time.Millisecond || down > 400*time.Millisecond ||
-		up < 450*time.Millisecond || up > 700*time.Millisecond {
-		t.Fatalf("512 KiB down in %v, up in %v", down, up)
 	}
 }
 

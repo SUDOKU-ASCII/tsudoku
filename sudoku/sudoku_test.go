@@ -142,34 +142,3 @@ func randBytes(n int) []byte {
 	}
 	return p
 }
-
-func BenchmarkPackedEncode(b *testing.B) {
-	for _, rate := range []float64{0, 0.2} {
-		b.Run(rateName(rate), func(b *testing.B) {
-			e, p := NewPackedEncoder(Keys{Up: []byte("k")}, Up, rate), randBytes(16<<10)
-			buf := make([]byte, 0, 64<<10)
-			b.SetBytes(int64(len(p)))
-			for b.Loop() {
-				buf = e.Append(buf[:0], p)
-			}
-		})
-	}
-}
-
-func BenchmarkPackedDecode(b *testing.B) {
-	p := randBytes(16 << 10)
-	w := NewPackedEncoder(Keys{Up: []byte("k")}, Up, 0).Append(nil, p)
-	d, buf := NewPackedDecoder(Keys{Up: []byte("k")}, Up), make([]byte, len(w))
-	b.SetBytes(int64(len(p)))
-	for b.Loop() {
-		copy(buf, w)
-		d.Decode(buf, buf)
-	}
-}
-
-func rateName(r float64) string {
-	if r == 0 {
-		return "nopad"
-	}
-	return "pad"
-}
