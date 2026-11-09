@@ -22,7 +22,7 @@ TCP     client hello (ASCII) | packed c2s ...       一个端口同时提供
 
 UDP     client hello（ASCII，一个数据报），之后是数据报编码的数据报
         server hello（ASCII，一个数据报），之后是数据报编码的数据报
-        └ QUIC 包：每个 UDP 关联一条流
+        └ QUIC 包：流（UDP 关联；TCP over UDP）
 
 httpht  上述 TCP 字节流，由 HTTP POST 请求承载
 ```
@@ -41,7 +41,7 @@ httpht  上述 TCP 字节流，由 HTTP POST 请求承载
 | 平面 | TCP 与 httpht | 原生 UDP |
 |---|---|---|
 | 控制面 | 两个 hello；tsumux 的 open、fin、reset、window、ping、pong | 两个 hello；QUIC 自身的帧 |
-| 数据面 | tsumux 的 data（TCP 流）与 dgram（UDP over TCP） | QUIC 流数据，每个 UDP 关联一条流 |
+| 数据面 | tsumux 的 data（TCP 流）与 dgram（UDP over TCP） | QUIC 流数据，每个 UDP 关联或 TCP 连接一条流 |
 
 ## 记号
 
@@ -415,7 +415,8 @@ tsumux 是一串帧：
 | 3 | 长度（1 字节），然后是 1..255 字节的域名 | 4 + 长度 |
 | 4 | IPv6，16 字节 | 19 |
 
-- **TCP。** 种类 0 的 open 帧携带目标地址。服务端连接目标并双向转发字节。
+- **TCP。** 种类 0 的 open 帧，或种类 0 的 QUIC 流的流头，携带目标地址。
+  服务端连接目标并双向转发字节。
 - **UDP。** 每个数据报是 `address | payload`。客户端到服务端时地址是目的
   地址；服务端到客户端时是源地址。服务端经一个未连接的 UDP 套接字转发每个
   关联（full cone）。每个关联中，每个域名只解析一次。去掉前 3 个字节的
@@ -432,8 +433,10 @@ CONNECT。它把流分散到一个小的会话池中。
 
 ## UDP
 
-服务端 MUST 在同一端口提供 TCP 与 UDP。客户端经原生 UDP 发送 UDP 关联；
-禁用原生 UDP 时，则作为种类 1 的 tsumux 流发送（UDP over TCP）。
+服务端 MAY 提供原生 UDP；若提供，则与 TCP 在同一端口，并像 TCP 上一样接受
+两种流。客户端经原生 UDP 发送 UDP 关联，或作为种类 1 的 tsumux 流发送（UDP
+over TCP）。它也 MAY 经原生 UDP 发送 TCP 连接（TCP over UDP），而不作为种类
+0 的 tsumux 流发送。
 
 **原生 UDP 握手。**
 
@@ -478,12 +481,21 @@ CONNECT。它把流分散到一个小的会话池中。
 - TLS 1.3 使用 ALPN `"tsudoku"`。服务端出示种子为 `export` 的 Ed25519
   密钥的证书；客户端只接受该密钥，因此 TLS 认证的两端与会话相同，无需 CA
   或名称。
-- 每个 UDP 关联是一条由客户端打开的双向流，承载消息
-  `uint16be(length) | proxy datagram`。任一方通过重置流来结束关联。
+- 每个 UDP 关联、每条经 UDP 的 TCP 连接，都是一条由客户端打开的双向流。
+  流以种类开头，与 tsumux 的 open 帧相同：
+
+  | 种类 | 之后 |
+  |---|---|
+  | 0 | 目标地址，然后是 TCP 字节 |
+  | 1 | 消息 `uint16be(length) \| proxy datagram` |
+
+  服务端 MUST 重置未知种类的流。种类 0 的流像 TCP 连接一样结束：FIN 半关闭，
+  重置则双向中止。已发出 FIN 的一方 MUST NOT 再重置其发送部分，否则尚未确认
+  的数据会被丢弃；它仍可停止读取。任一方通过重置流来结束关联。
 - QUIC 包 SHOULD NOT 超过 1452 字节，这样每个包最多占两个数据报。
 
 *参考说明。* 参考客户端保持一条 QUIC 连接，只提供 X25519，使其第一批数据
-能放进一个包。空闲超时为 30 s。当连接承载着关联时，客户端以 `[10 s, 20 s)`
+能放进一个包。空闲超时为 30 s。当连接承载着流时，客户端以 `[10 s, 20 s)`
 内的随机间隔发送一个空的 QUIC DATAGRAM 帧，以保持连接及其路径上的 NAT 存活。
 新连接使用新的套接字和新的 hello。两端使用 BBR 拥塞控制：在有随机丢包的
 长路径上，Reno 这类基于丢包的算法只能用到带宽的一小部分。
@@ -495,7 +507,7 @@ CONNECT。它把流分散到一个小的会话池中。
 | 数据报 | 完整的 5 字节组：选择符，然后是数据与填充符号 | 数据报编码 |
 | 明文 | `head(1) \| body` | 分帧 |
 | 消息 | 一个 QUIC 包，完整或分片 | QUIC |
-| QUIC 流，每个关联一条 | `uint16be(length) \| proxy datagram`，重复 | QUIC |
+| QUIC 流，每个关联或 TCP 连接一条 | `kind(1)`，之后种类 0 为 `address \| TCP 字节`，种类 1 为 `uint16be(length) \| proxy datagram`，重复 | QUIC |
 | 代理数据报 | `address \| payload` | 代理 |
 
 ## httpht
@@ -573,7 +585,7 @@ URL 的 host 以外的地址，例如 CDN 的优选 IP。经 httpht 时，UDP �
 - 协议名 `"tsudoku/1"` 绑定在握手中。主版本不同的两端握手失败，于是服务端
   转入 fallback。
 - 新能力加在 hello 扩展（未知则忽略）、tsumux 扩展帧 0x80..0xFF（未知则跳过）、
-  新的流种类（未知则重置）以及服务端打开的偶数流 id 中。
+  新的流种类（tsumux 流与 QUIC 流皆然，未知则重置）以及服务端打开的偶数流 id 中。
 - httpht 的 kind 2..255 保留。
 - 以下固定常量属于第 1 版：
   - 各字节流标签；

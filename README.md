@@ -25,8 +25,9 @@ The protocol is specified in [docs/protocol.md](docs/protocol.md).
   waits for the server to send first; it relays it to a configured fallback
   service.
 - One port serves TCP; native UDP, as QUIC streams inside sudoku
-  datagrams, with BBR congestion control; and httpht, which carries
-  sessions in HTTP requests and can pass through a CDN.
+  datagrams, with BBR congestion control, which carries UDP and, if the
+  client chooses, TCP; and httpht, which carries sessions in HTTP requests
+  and can pass through a CDN.
 - Tables are derived per session and per direction. The two directions
   never use the same template, and the template changes every 16384
   symbols.
@@ -93,7 +94,7 @@ direction.
 **This is no cipher.** However secret, a table that swaps each byte for a
 grid is a substitution, and enough known plaintext gives it away. tsudoku
 makes traffic look like puzzles; secrecy is up to TLS to the target. See
-[Security](#security).
+the threat model in [docs/protocol.md](docs/protocol.md#threat-model).
 
 ## Build
 
@@ -136,10 +137,10 @@ credential:  …   the user's goes into the server's users
 | `private-key` | | server private key |
 | `users` | | users, see Users |
 | `fallback` | required | where connections that fail the handshake go |
-| `udp` | `true` | serve native UDP on the same port |
+| `udp` | `on` | `on`: serve native UDP on the same port; `off`: TCP only |
 | `httpht.enable` | `false` | serve httpht on the same port |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
-| `log` | `info` | `error`, `warn`, `info` or `debug`, see Logs |
+| `log` | `info` | `error`, `warn`, `info` or `debug` |
 
 ### Users
 
@@ -201,7 +202,7 @@ one, as by a reverse proxy.
 | `server-key` | | server public key; makes the configuration a client's |
 | `private-key` | | user private key |
 | `listen` | `127.0.0.1:1080` | SOCKS5 (TCP and UDP) and HTTP proxy, one port |
-| `udp` | `true` | native UDP; `false`: UDP over the TCP session |
+| `udp` | `on` | `on`: UDP over native UDP; `off`: over the TCP session; `force`: TCP too over native UDP, without falling back |
 | `httpht.enable` | `false` | connect over httpht |
 | `httpht.host` | `http://server` | httpht URL prefix |
 | `conns` | `2` | sessions in the pool |
@@ -209,7 +210,7 @@ one, as by a reverse proxy.
 | `rules` | China lists | see Routing |
 | `dns` | see DNS | DNS over HTTPS servers |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
-| `log` | `info` | `error`, `warn`, `info` or `debug`, see Logs |
+| `log` | `info` | `error`, `warn`, `info` or `debug` |
 
 ### httpht and CDNs
 
@@ -226,7 +227,8 @@ one, as by a reverse proxy.
 the `Host` header, and its path is a prefix of your choice. `server`, if
 given, is the address actually dialed, such as a preferred IP address of
 the CDN; otherwise it is the URL's host. Over httpht, UDP goes over the
-session as well. The CDN must stream responses rather than buffer them.
+session as well: `udp` is ignored, and `force` is an error. The CDN must
+stream responses rather than buffer them.
 
 ### Routing
 
@@ -321,7 +323,7 @@ system resolver is used. Set `dns` to use other servers, preferably by IP:
 A client configuration is also a link:
 
 ```
-tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=false#name
+tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=off#name
 ```
 
 The server key and private key are the user and password, the server is
@@ -358,7 +360,7 @@ docker logs tsudoku
 | `TSUDOKU_FALLBACK` | required | `fallback` |
 | `TSUDOKU_PORT` | `443` | the port, TCP and UDP |
 | `TSUDOKU_USERS` | `default` | the users' aliases, comma-separated |
-| `TSUDOKU_UDP` | `true` | `udp` |
+| `TSUDOKU_UDP` | `on` | `udp`: `on` or `off` |
 | `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
 | `TSUDOKU_PADDING` | `0` | `padding-rate` |
 | `TSUDOKU_HOST` | the public IP | the server's name or address in links |
@@ -386,45 +388,11 @@ private keys: the image keeps them in `/etc/tsudoku/clients/ALIAS.json`,
 readable by root only. Deleting a user's file once its link is handed out
 leaves the user as it is, but its link can no longer be printed. A link
 takes its port, `udp` and `padding-rate` from `server.json`, and any other
-client field from the user's file, such as `"mode": "global"`.
+client field from the user's file, such as `"mode": "global"` or
+`"udp": "force"`.
 
 With `--network host` the server listens on the host's port. With `-p`,
 publish the same port for TCP and UDP: `-p 443:443/tcp -p 443:443/udp`.
-
-## Logs
-
-Either end logs to standard error, a line an event, the subject first, set
-off by `›`:
-
-```
-2026-11-07 15:04:05  INFO   server listening on [::]:443 · tcp+udp · 2 users · fallback https://www.example.com
-2026-11-07 15:04:09  DEBUG  alice › 203.0.113.9:40112 · tcp example.com:443
-2026-11-07 15:04:09  DEBUG  127.0.0.1:53122 › tcp github.com:443 → proxy
-```
-
-On a terminal the time is dimmed, the level colored, the subject bold and
-the route colored by where it goes, unless `NO_COLOR` is set; to a file or
-journald the lines are plain.
-
-| `log` | adds |
-|---|---|
-| `error` | what the operator has to mend, such as usage that cannot be saved |
-| `warn` | the server unreachable, or not taking the client's keys; a list that fails to download |
-| `info` | start, lists loaded, the server reached again, users out of data, a new month |
-| `debug` | every session, connection and its route, and every handshake that fails, to the fallback |
-
-The default, `info`, writes only what happens rarely. A client logs once
-when the server starts to fail and once when it works again, not every
-attempt. Below the level, a line costs a comparison: `debug` off, a
-connection allocates nothing more.
-
-## Security
-
-The handshake authenticates both ends and is forward secret, but the data
-plane is not encrypted: the session keys only select the sudoku tables,
-which hide structure but are no cipher. Use end-to-end encryption, such as
-HTTPS to the target. See the threat model in
-[docs/protocol.md](docs/protocol.md#threat-model).
 
 ## License
 

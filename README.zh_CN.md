@@ -19,7 +19,8 @@ QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
 - 服务端不回应无法验证的连接，也不回应等待服务端先发送的连接，而是将其
   转发给配置的 fallback 服务。
 - 一个端口同时提供 TCP；原生 UDP，即数独数据报中的 QUIC 流，使用 BBR
-  拥塞控制；以及 httpht，以 HTTP 请求承载会话，可经过 CDN。
+  拥塞控制，承载 UDP，客户端选择时也承载 TCP；以及 httpht，以 HTTP 请求
+  承载会话，可经过 CDN。
 - 码表按会话、按方向生成。上下行从不使用同一模板，模板每 16384 个符号
   更换一次。
 - tsumux 在一个会话上复用多条流。空闲的会话不发送任何数据。
@@ -76,7 +77,8 @@ QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
 
 **这不是加密。** 无论码表多么保密，把每个字节换成一个盘面都只是替换，
 足够多的已知明文就能把它还原出来。tsudoku 让流量看起来像谜题，保密要靠
-到目标的 TLS。详见[安全](#安全)。
+到目标的 TLS。详见 [docs/protocol.zh_CN.md](docs/protocol.zh_CN.md#威胁模型)
+中的威胁模型。
 
 ## 构建
 
@@ -117,10 +119,10 @@ credential:  …   用户凭据填入服务端的 users
 | `private-key` | | 服务端私钥 |
 | `users` | | 用户，见用户 |
 | `fallback` | 必填 | 握手失败的连接交给谁 |
-| `udp` | `true` | 在同一端口提供原生 UDP |
+| `udp` | `on` | `on`：在同一端口提供原生 UDP；`off`：只有 TCP |
 | `httpht.enable` | `false` | 在同一端口提供 httpht |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
-| `log` | `info` | `error`、`warn`、`info` 或 `debug`，见日志 |
+| `log` | `info` | `error`、`warn`、`info` 或 `debug` |
 
 ### 用户
 
@@ -176,7 +178,7 @@ fallback，如同反向代理。
 | `server-key` | | 服务端公钥；有它即为客户端配置 |
 | `private-key` | | 用户私钥 |
 | `listen` | `127.0.0.1:1080` | SOCKS5（TCP 与 UDP）和 HTTP 代理，同一端口 |
-| `udp` | `true` | 原生 UDP；`false`：UDP 走 TCP 会话 |
+| `udp` | `on` | `on`：UDP 走原生 UDP；`off`：走 TCP 会话；`force`：TCP 也走原生 UDP，不回落 |
 | `httpht.enable` | `false` | 经 httpht 连接 |
 | `httpht.host` | `http://server` | httpht 的 URL 前缀 |
 | `conns` | `2` | 连接池中的会话数 |
@@ -184,7 +186,7 @@ fallback，如同反向代理。
 | `rules` | 中国大陆列表 | 见分流 |
 | `dns` | 见 DNS | DNS over HTTPS 服务器 |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
-| `log` | `info` | `error`、`warn`、`info` 或 `debug`，见日志 |
+| `log` | `info` | `error`、`warn`、`info` 或 `debug` |
 
 ### httpht 与 CDN
 
@@ -199,7 +201,8 @@ fallback，如同反向代理。
 
 `host` 是一个 URL，`https` 即开启 TLS。其 host 是 TLS SNI 和 `Host` 头，
 路径是自选前缀。`server` 若填写，则是实际拨号的地址，例如 CDN 优选 IP；否则用 URL 的 host。
-走 httpht 时 UDP 也经会话承载。CDN 必须流式转发响应，不能整体缓冲。
+走 httpht 时 UDP 也经会话承载：`udp` 被忽略，`force` 则报错。CDN 必须流式
+转发响应，不能整体缓冲。
 
 ### 分流
 
@@ -280,7 +283,7 @@ GitHub 上的列表还会从 `raw.githubusercontent.com` 获取。
 客户端配置也可以是一个链接：
 
 ```
-tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=false#name
+tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=off#name
 ```
 
 服务端公钥与用户私钥作为用户名与密码，服务端作为 host，其余与默认值不同
@@ -315,7 +318,7 @@ docker logs tsudoku
 | `TSUDOKU_FALLBACK` | 必填 | `fallback` |
 | `TSUDOKU_PORT` | `443` | 端口，TCP 与 UDP |
 | `TSUDOKU_USERS` | `default` | 用户别名，逗号分隔 |
-| `TSUDOKU_UDP` | `true` | `udp` |
+| `TSUDOKU_UDP` | `on` | `udp`：`on` 或 `off` |
 | `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
 | `TSUDOKU_PADDING` | `0` | `padding-rate` |
 | `TSUDOKU_HOST` | 公网 IP | 链接中服务端的域名或地址 |
@@ -341,40 +344,10 @@ docker restart tsudoku                      # 增删的用户生效
 `/etc/tsudoku/clients/ALIAS.json`，仅 root 可读。链接发出后删掉该用户的文
 件，用户不受影响，只是不能再打印其链接。链接的端口、`udp` 与
 `padding-rate` 取自 `server.json`，其余客户端字段取自用户的文件，例如
-`"mode": "global"`。
+`"mode": "global"` 或 `"udp": "force"`。
 
 用 `--network host` 时服务端监听宿主机的端口。用 `-p` 时，TCP 与 UDP 映射
 同一端口：`-p 443:443/tcp -p 443:443/udp`。
-
-## 日志
-
-两端都把日志写到标准错误，一个事件一行，主语在前，以 `›` 隔开：
-
-```
-2026-11-07 15:04:05  INFO   server listening on [::]:443 · tcp+udp · 2 users · fallback https://www.example.com
-2026-11-07 15:04:09  DEBUG  alice › 203.0.113.9:40112 · tcp example.com:443
-2026-11-07 15:04:09  DEBUG  127.0.0.1:53122 › tcp github.com:443 → proxy
-```
-
-在终端中，时间变暗、级别着色、主语加粗，分流结果按去向着色，设置了
-`NO_COLOR` 时除外；写入文件或 journald 时为纯文本。
-
-| `log` | 新增 |
-|---|---|
-| `error` | 需要运维处理的问题，如用量无法保存 |
-| `warn` | 服务端连不上，或不接受客户端的密钥；列表下载失败 |
-| `info` | 启动、列表加载、服务端恢复连通、用户流量用尽、新的一月 |
-| `debug` | 每个会话、每个连接及其分流结果，以及每个转给 fallback 的失败握手 |
-
-默认 `info` 只记录低频事件。客户端在服务端开始失败时记一次、恢复时记
-一次，而不是每次尝试都记。低于所设级别的日志只花一次比较：关闭 `debug`
-时，每个连接不多分配任何内存。
-
-## 安全
-
-握手认证双方且前向安全，但数据面不加密：会话密钥只选择数独表，它隐藏结构
-却不是密码。请使用端到端加密，例如到目标的 HTTPS。详见
-[docs/protocol.zh_CN.md](docs/protocol.zh_CN.md#威胁模型) 中的威胁模型。
 
 ## 许可证
 

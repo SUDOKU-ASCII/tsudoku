@@ -94,29 +94,32 @@ func (s *Server) serveConn(c net.Conn) {
 
 func (s *Server) serveStream(st *mux.Stream, who string) {
 	switch st.Kind() {
+	case mux.KindStream:
+		s.connect(st, st.Addr(), who)
 	case mux.KindDatagram:
 		logs.Debug.Printf("%s · udp", who)
 		ServeDatagrams(st)
-		return
-	case mux.KindStream:
 	default: // a kind from a later version
 		st.Close()
-		return
 	}
-	a, rest, err := parseAddr(st.Addr())
+}
+
+// connect relays conn to the target whose address, encoded, is a.
+func (s *Server) connect(conn net.Conn, a []byte, who string) {
+	t, rest, err := parseAddr(a)
 	if err != nil || len(rest) > 0 {
-		st.Close()
+		conn.Close()
 		return
 	}
-	c, err := s.dialer.Dial("tcp", a.String())
+	c, err := s.dialer.Dial("tcp", t.String())
 	if logs.Debug.On() {
-		logs.Debug.Printf("%s · tcp %v%s", who, a, failure(err))
+		logs.Debug.Printf("%s · tcp %v%s", who, t, failure(err))
 	}
 	if err != nil {
-		st.Close()
+		conn.Close()
 		return
 	}
-	relay(st, c)
+	relay(conn, c)
 }
 
 // failure is ": err" for the log, "" for no error, or a rejection, which
@@ -129,7 +132,7 @@ func failure(err error) string {
 }
 
 // Datagrams is one UDP association, carried by a mux datagram stream or a
-// native UDP session. Each datagram is an address followed by the payload.
+// QUIC stream. Each datagram is an address followed by the payload.
 type Datagrams interface {
 	ReadDatagram() ([]byte, error)
 	WriteDatagram([]byte) error

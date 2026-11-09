@@ -23,7 +23,7 @@ TCP     client hello (ASCII) | packed c2s ...       one port serves TCP,
 
 UDP     client hello (ASCII, one datagram), then datagram-codec datagrams
         server hello (ASCII, one datagram), then datagram-codec datagrams
-        └ QUIC packets: one stream per UDP association
+        └ QUIC packets: streams (UDP associations; TCP over UDP)
 
 httpht  the TCP byte stream above, carried by HTTP POST requests
 ```
@@ -44,7 +44,7 @@ connection to a fallback service.
 | Plane | TCP and httpht | Native UDP |
 |---|---|---|
 | control | hellos; tsumux open, fin, reset, window, ping, pong | hellos; QUIC's own frames |
-| data | tsumux data (TCP streams) and dgram (UDP over TCP) | QUIC stream data, one stream per UDP association |
+| data | tsumux data (TCP streams) and dgram (UDP over TCP) | QUIC stream data, one stream per UDP association or TCP connection |
 
 ## Notation
 
@@ -460,8 +460,9 @@ then the name) and 4 is IPv6 (16 bytes).
 | 3 | length(1), then a name of 1..255 bytes | 4 + length |
 | 4 | IPv6, 16 bytes | 19 |
 
-- **TCP.** A kind-0 open frame carries the target address. The server dials
-  the target and relays bytes both ways.
+- **TCP.** A kind-0 open frame, or the head of a kind-0 QUIC stream,
+  carries the target address. The server dials the target and relays bytes
+  both ways.
 - **UDP.** Every datagram is `address | payload`. From client to server the
   address is the destination; from server to client it is the source. The
   server relays each association through one unconnected UDP socket (full
@@ -483,9 +484,11 @@ are resolved locally.
 
 ## UDP
 
-A server MUST serve TCP and UDP on the same port. A client sends UDP
-associations over native UDP, or, with native UDP disabled, as kind-1 tsumux
-streams (UDP over TCP).
+A server MAY serve native UDP; if it does, on the same port as TCP, where
+it takes both stream kinds, as on TCP. A client sends UDP associations over
+native UDP, or as kind-1 tsumux streams (UDP over TCP). It MAY send TCP
+connections over native UDP too (TCP over UDP), instead of as kind-0 tsumux
+streams.
 
 **Native UDP handshake.**
 
@@ -539,15 +542,26 @@ resent within a round trip instead of when the application times out.
   the Ed25519 key whose seed is `export`; the client accepts that key
   alone, so TLS authenticates the same ends as the session, without CAs
   or names.
-- Each UDP association is one client-opened bidirectional stream, which
-  carries messages `uint16be(length) | proxy datagram`. Either side ends
-  an association by resetting the stream.
+- Each UDP association, and each TCP connection over UDP, is one
+  client-opened bidirectional stream. The stream starts with its kind, as
+  a tsumux open frame does:
+
+  | kind | then |
+  |---|---|
+  | 0 | the target address, then the TCP bytes |
+  | 1 | messages `uint16be(length) \| proxy datagram` |
+
+  A server MUST reset a stream of an unknown kind. A kind-0 stream ends as
+  a TCP connection does: FIN half-closes, a reset aborts both ways. A side
+  that has sent FIN MUST NOT then reset its sending part, which would
+  discard its unacknowledged data; it may still stop reading. Either side
+  ends an association by resetting the stream.
 - QUIC packets SHOULD NOT exceed 1452 bytes, so each takes at most two
   datagrams.
 
 *Informative.* The reference client keeps one QUIC connection, offering
 X25519 alone so that its first flight fits one packet. Its idle timeout
-is 30 s. While the connection carries associations, the client sends an
+is 30 s. While the connection carries streams, the client sends an
 empty QUIC DATAGRAM frame at random intervals in `[10 s, 20 s)` to keep
 it, and the NATs on its path, alive. A new connection starts with a new
 socket and a new hello. Both ends use BBR congestion control: on a long
@@ -561,7 +575,7 @@ A native UDP datagram, outermost first:
 | datagram | whole 5-byte groups: selector, then data and padding symbols | Datagram codec |
 | plaintext | `head(1) \| body` | Framing |
 | message | one QUIC packet, whole or in pieces | QUIC |
-| QUIC stream, one per association | `uint16be(length) \| proxy datagram`, repeated | QUIC |
+| QUIC stream, one per association or TCP connection | `kind(1)`, then for kind 0 `address \| TCP bytes`, for kind 1 `uint16be(length) \| proxy datagram`, repeated | QUIC |
 | proxy datagram | `address \| payload` | Proxy |
 
 ## httpht
@@ -648,8 +662,8 @@ httpht, UDP associations travel as tsumux datagram streams.
 - The protocol name `"tsudoku/1"` is bound into the handshake. Peers of
   different major versions fail the handshake, so the server falls back.
 - New capabilities go in hello extensions (ignored when unknown), tsumux
-  extension frames 0x80..0xFF (skipped when unknown), new stream kinds
-  (reset when unknown) and server-opened even stream ids.
+  extension frames 0x80..0xFF (skipped when unknown), new stream kinds,
+  of tsumux and QUIC streams alike (reset when unknown), and server-opened even stream ids.
 - httpht kinds 2..255 are reserved.
 - Fixed constants are part of version 1:
   - the stream labels;

@@ -38,9 +38,8 @@ init() {
 		die "TSUDOKU_FALLBACK: required on the first start: where probes go, such as www.example.com:443"
 	aliases=$(echo "${TSUDOKU_USERS:-default}" | tr ',' ' ')
 	for a in $aliases; do valid "$a"; done
-	for v in "TSUDOKU_UDP=${TSUDOKU_UDP:-true}" "TSUDOKU_HTTPHT=${TSUDOKU_HTTPHT:-false}"; do
-		case ${v#*=} in true | false) ;; *) die "${v%%=*}: true or false" ;; esac
-	done
+	case ${TSUDOKU_UDP:-on} in on | off) ;; *) die "TSUDOKU_UDP: on or off" ;; esac
+	case ${TSUDOKU_HTTPHT:-false} in true | false) ;; *) die "TSUDOKU_HTTPHT: true or false" ;; esac
 	echo "${TSUDOKU_PADDING:-0}" | grep -Eq '^[0-9]*\.?[0-9]+$' || die "TSUDOKU_PADDING: a number in [0, 1]"
 	mkdir -p "$dir/clients"
 	# shellcheck disable=SC2046 # private key, public key, credential
@@ -49,7 +48,7 @@ init() {
 	final=$server
 	server=$server.new
 	jq -n --arg listen ":${TSUDOKU_PORT:-443}" --arg key "$1" --arg fallback "$TSUDOKU_FALLBACK" \
-		--argjson udp "${TSUDOKU_UDP:-true}" --argjson httpht "${TSUDOKU_HTTPHT:-false}" \
+		--arg udp "${TSUDOKU_UDP:-on}" --argjson httpht "${TSUDOKU_HTTPHT:-false}" \
 		--argjson padding "${TSUDOKU_PADDING:-0}" '
 		{listen: $listen, "private-key": $key, users: [], fallback: $fallback, udp: $udp}
 		+ if $httpht then {httpht: {enable: true}} else {} end
@@ -108,7 +107,7 @@ link() {
 	l=$(jq -n --slurpfile s "$server" --slurpfile c "$dir/clients/$1.json" --arg addr "$addr" \
 		--arg host "${TSUDOKU_HTTPHT_HOST:-}" '
 		$s[0] as $s
-		| {udp: ($s.udp != false)}
+		| if $s.udp == "off" then {udp: "off"} else {} end
 		+ if $s["padding-rate"] then {"padding-rate": $s["padding-rate"]} else {} end
 		+ if $host != "" and $s.httpht.enable then {httpht: {enable: true, host: $host}} else {server: $addr} end
 		+ $c[0]' | tsudoku link -c /dev/stdin)

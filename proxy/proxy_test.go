@@ -30,6 +30,7 @@ func listen(t *testing.T) net.Listener {
 type env struct {
 	proxy  string // client with UDP over TCP
 	native string // client with native UDP
+	forced string // client with TCP over native UDP too
 	web    string // client over httpht
 	direct string // client in direct mode, rejecting blocked.example
 	server string
@@ -100,6 +101,10 @@ func setup(t *testing.T) env {
 	nc := NewClient(server, hc, 2)
 	nc.OpenUDP = nc.DialUDP
 	go nc.Serve(nln)
+	fln := listen(t)
+	fc := NewClient(server, hc, 2)
+	fc.OpenTCP, fc.OpenUDP = fc.DialTCP, fc.DialUDP
+	go fc.Serve(fln)
 	wln := listen(t)
 	wc := NewClient(server, hc, 2)
 	wc.Dial = httpht.NewDialer("http://"+server+"/any/prefix", spub, nil).Dial
@@ -110,7 +115,7 @@ func setup(t *testing.T) env {
 		t.Fatal(err)
 	}
 	go dc.Serve(dln)
-	return env{cln.Addr().String(), nln.Addr().String(), wln.Addr().String(), dln.Addr().String(), server,
+	return env{cln.Addr().String(), nln.Addr().String(), fln.Addr().String(), wln.Addr().String(), dln.Addr().String(), server,
 		echo.Addr().(*net.TCPAddr).AddrPort(), uc.LocalAddr().(*net.UDPAddr).AddrPort()}
 }
 
@@ -152,6 +157,11 @@ func TestProxy(t *testing.T) {
 
 	t.Run("socks", func(t *testing.T) {
 		c, _ := socksRequest(t, proxy, 1, addr{ip: tcpEcho.Addr(), port: tcpEcho.Port()})
+		echoed(t, c, c, msg)
+	})
+
+	t.Run("tou", func(t *testing.T) {
+		c, _ := socksRequest(t, e.forced, 1, addr{ip: tcpEcho.Addr(), port: tcpEcho.Port()})
 		echoed(t, c, c, msg)
 	})
 
@@ -220,7 +230,7 @@ func TestProxy(t *testing.T) {
 		echoed(t, c, r, msg)
 	})
 
-	for name, proxy := range map[string]string{"uot": proxy, "uou": e.native, "direct": e.direct} {
+	for name, proxy := range map[string]string{"uot": proxy, "uou": e.native, "force": e.forced, "direct": e.direct} {
 		t.Run(name, func(t *testing.T) {
 			_, bound := socksRequest(t, proxy, 3, addr{ip: netip.IPv4Unspecified()})
 			uc, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(bound))

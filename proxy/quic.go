@@ -26,10 +26,13 @@ import (
 	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
 
-// Over native UDP, as in juicity, each UDP association is a QUIC stream on
-// the one QUIC connection of a client, so a lost datagram is resent within
-// a round trip rather than when the application times out. A stream
-// carries messages uint16be(len) | message, each a proxy datagram.
+// Over native UDP, as in juicity, each UDP association, and each TCP
+// connection of DialTCP, is a QUIC stream on the one QUIC connection of a
+// client, so a lost datagram is resent within a round trip rather than when
+// the application times out. A stream starts with its kind, as a mux open
+// does: mux.KindStream and the target address, then the TCP bytes; or
+// mux.KindDatagram, then messages uint16be(len) | message, each a proxy
+// datagram.
 const (
 	quicIdle   = 30 * time.Second // silence that ends a QUIC connection
 	quicPacket = 1452             // the most quic-go sends: two datagrams either way
@@ -140,35 +143,106 @@ func (s *Server) ServeUDP(pc *net.UDPConn) error {
 					logs.Debug.Printf("%s · session ends: %v", who, err)
 					return
 				}
-				logs.Debug.Printf("%s · udp", who)
-				d := newStreamDatagrams(st, nil)
-				d.user = p.user
-				go ServeDatagrams(d)
+				go s.serveQUIC(qc, st, p.user, who)
 			}
 		}()
 	}
 }
 
-// quicConn is the client's QUIC connection and how many associations it
+// serveQUIC serves a stream of a native UDP session as serveStream does a
+// mux stream; u is the user, whose bandwidth it counts against.
+func (s *Server) serveQUIC(qc *quic.Conn, st *quic.Stream, u *users.User, who string) {
+	var h [2 + 255 + 2]byte // kind, then the longest address after it
+	if _, err := io.ReadFull(st, h[:1]); err != nil {
+		abort(st)
+		return
+	}
+	switch h[0] {
+	case mux.KindStream:
+		a, err := readAddr(st, h[:])
+		if err != nil {
+			abort(st)
+			return
+		}
+		s.connect(&streamConn{Stream: st, conn: qc, user: u}, a, who)
+	case mux.KindDatagram:
+		logs.Debug.Printf("%s · udp", who)
+		d := newStreamDatagrams(st, nil)
+		d.user = u
+		ServeDatagrams(d)
+	default: // a kind from a later version
+		abort(st)
+	}
+}
+
+// readAddr reads an encoded address from r into b, which it must fit.
+func readAddr(r io.Reader, b []byte) ([]byte, error) {
+	if _, err := io.ReadFull(r, b[:2]); err != nil {
+		return nil, err
+	}
+	n := addrSize(b)
+	if n == 0 {
+		return nil, errAddr
+	}
+	_, err := io.ReadFull(r, b[2:n])
+	return b[:n], err
+}
+
+func abort(st *quic.Stream) {
+	st.CancelRead(0)
+	st.CancelWrite(0)
+}
+
+// quicConn is the client's QUIC connection and how many streams it
 // carries.
 type quicConn struct {
 	*quic.Conn
 	open atomic.Int32
 }
 
-// DialUDP opens a UDP association over native UDP, on the QUIC connection
-// it dials when there is none (live).
+// DialUDP opens a UDP association over native UDP.
 func (c *Client) DialUDP() (Datagrams, error) {
+	st, qc, err := c.openQUIC([]byte{mux.KindDatagram})
+	if err != nil {
+		return nil, err
+	}
+	return newStreamDatagrams(st, func() { qc.open.Add(-1) }), nil
+}
+
+// DialTCP connects to address through the server over native UDP (TCP over
+// UDP).
+func (c *Client) DialTCP(address string) (net.Conn, error) {
+	a, err := parseHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	st, qc, err := c.openQUIC(appendAddr([]byte{mux.KindStream}, a))
+	if err != nil {
+		return nil, err
+	}
+	return &streamConn{Stream: st, conn: qc.Conn, closed: func() { qc.open.Add(-1) }}, nil
+}
+
+// openQUIC opens a stream that starts with h, on the QUIC connection it
+// dials when there is none (live). Like a mux open, it does not wait for
+// the server. It waits for the server to allow another stream, though.
+func (c *Client) openQUIC(h []byte) (*quic.Stream, *quicConn, error) {
 	qc, err := c.quicConn()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	st, err := qc.OpenStream()
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	defer cancel()
+	st, err := qc.OpenStreamSync(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if _, err := st.Write(h); err != nil {
+		abort(st)
+		return nil, nil, err
 	}
 	qc.open.Add(1)
-	return newStreamDatagrams(st, func() { qc.open.Add(-1) }), nil
+	return st, qc, nil
 }
 
 func (c *Client) quicConn() (*quicConn, error) {
@@ -218,8 +292,8 @@ func (c *Client) dialQUIC() (*quicConn, error) {
 }
 
 // keepalive keeps the connection and the NATs on its path alive while it
-// carries associations, at random intervals, and closes the link when the
-// connection ends. Without associations, the connection idles out.
+// carries streams, at random intervals, and closes the link when the
+// connection ends. Without streams, the connection idles out.
 func (qc *quicConn) keepalive(tr *quic.Transport, l *udpLink) {
 	defer l.Close()
 	defer tr.Close()
@@ -295,3 +369,48 @@ func (d *streamDatagrams) Close() error {
 	})
 	return nil
 }
+
+// streamConn is a TCP connection on a QUIC stream.
+type streamConn struct {
+	*quic.Stream
+	conn   *quic.Conn
+	user   *users.User // whose bandwidth the payload counts against, on the server
+	closed func()
+	fin    atomic.Bool
+	once   sync.Once
+}
+
+func (c *streamConn) Read(b []byte) (int, error) {
+	n, err := c.Stream.Read(b)
+	c.user.Up(n)
+	return n, err
+}
+
+func (c *streamConn) Write(b []byte) (int, error) {
+	c.user.Down(len(b))
+	return c.Stream.Write(b)
+}
+
+// CloseWrite sends end-of-stream; the stream stays readable.
+func (c *streamConn) CloseWrite() error {
+	c.fin.Store(true)
+	return c.Stream.Close()
+}
+
+// Close stops reading, and unless CloseWrite came first, resets the stream.
+// After end-of-stream, it must not: data not yet acknowledged would be lost.
+func (c *streamConn) Close() error {
+	c.once.Do(func() {
+		c.CancelRead(0) // nothing to do after end-of-stream was read
+		if !c.fin.Load() {
+			c.CancelWrite(0)
+		}
+		if c.closed != nil {
+			c.closed()
+		}
+	})
+	return nil
+}
+
+func (c *streamConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
+func (c *streamConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }

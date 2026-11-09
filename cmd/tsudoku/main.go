@@ -39,7 +39,7 @@ type config struct {
 	Listen      string       `json:"listen,omitempty"`
 	PrivateKey  string       `json:"private-key,omitempty"`
 	PaddingRate float64      `json:"padding-rate,omitempty"`
-	UDP         bool         `json:"udp"`             // native UDP; off: UDP over TCP
+	UDP         string       `json:"udp"`             // native UDP: off, on, or for a client, force
 	HTTPHT      httphtConfig `json:"httpht,omitzero"` // server: also accept httpht; client: connect over it
 	Log         string       `json:"log,omitempty"`   // error, warn, info or debug; absent: info
 
@@ -59,7 +59,7 @@ type httphtConfig struct {
 	Host   string `json:"host,omitempty"` // client: URL prefix; absent: http://server
 }
 
-func defaults() config { return config{UDP: true, Conns: 2} }
+func defaults() config { return config{UDP: "on", Conns: 2} }
 
 const clientListen = "127.0.0.1:1080"
 
@@ -114,7 +114,11 @@ func decode(b []byte) (config, error) {
 	cfg := defaults()
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
-	return cfg, d.Decode(&cfg)
+	err := d.Decode(&cfg)
+	if e, ok := err.(*json.UnmarshalTypeError); ok && e.Field == "udp" {
+		err = fmt.Errorf(`udp: "off", "on" or "force", not a %s`, e.Value)
+	}
+	return cfg, err
 }
 
 // A link is a client configuration as a URL: the server key and private
@@ -122,7 +126,7 @@ func decode(b []byte) (config, error) {
 // differs from its default as a query parameter of the same name, a JSON
 // value, or for strings also the bare string:
 //
-//	tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?padding-rate=0.1&udp=false#name
+//	tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?padding-rate=0.1&udp=off#name
 func parseLink(s string) (config, error) {
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme != "tsudoku" || u.User == nil {
@@ -180,6 +184,9 @@ func run(cfg *config, path string) error {
 	if cfg.ServerKey != "" {
 		return client(cfg)
 	}
+	if cfg.UDP != "on" && cfg.UDP != "off" {
+		return fmt.Errorf(`udp: %q: a server's is "on" or "off"`, cfg.UDP)
+	}
 	if cfg.Fallback == "" {
 		return errors.New("fallback: required: the service, host:port or http(s) URL, that probes are relayed to")
 	}
@@ -225,7 +232,7 @@ func run(cfg *config, path string) error {
 	if ht != nil {
 		go srv.Serve(ht)
 	}
-	if cfg.UDP { // on the same port
+	if cfg.UDP == "on" { // on the same port
 		pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(ln.Addr().(*net.TCPAddr).AddrPort()))
 		if err != nil {
 			return err
@@ -233,7 +240,7 @@ func run(cfg *config, path string) error {
 		go func() { fatal(srv.ServeUDP(pc)) }()
 	}
 	over := "tcp"
-	if cfg.UDP {
+	if cfg.UDP == "on" {
 		over += "+udp"
 	}
 	if cfg.HTTPHT.Enable {
@@ -245,6 +252,12 @@ func run(cfg *config, path string) error {
 
 func client(cfg *config) error {
 	ht := &cfg.HTTPHT
+	if cfg.UDP != "off" && cfg.UDP != "on" && cfg.UDP != "force" {
+		return fmt.Errorf(`udp: %q: "off", "on" or "force"`, cfg.UDP)
+	}
+	if ht.Enable && cfg.UDP == "force" {
+		return errors.New(`udp: "force" sends everything over native UDP; httpht sends everything over HTTP: choose one`)
+	}
 	if ht.Enable && ht.Host == "" {
 		ht.Host = "http://" + cfg.Server
 	}
@@ -277,13 +290,18 @@ func client(cfg *config) error {
 	dns := doh.New(cfg.DNS)
 	cl := proxy.NewClient(cfg.Server, hc, cfg.Conns)
 	cl.Router, cl.DNS = rt, dns
-	if ht.Enable {
+	over := map[string]string{"off": "tcp", "on": "tcp+udp", "force": "udp"}[cfg.UDP]
+	switch {
+	case ht.Enable:
 		// UDP goes over the session too, as UDP over TCP.
 		cl.Dial = httpht.NewDialer(ht.Host, cfg.ServerKey, func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return dns.Dial(ctx, network, cfg.Server)
 		}).Dial
-	} else if cfg.UDP {
+		over = ht.Host
+	case cfg.UDP == "on":
 		cl.OpenUDP = cl.DialUDP
+	case cfg.UDP == "force":
+		cl.OpenTCP, cl.OpenUDP = cl.DialTCP, cl.DialUDP
 	}
 	// Lists are fetched directly, and if that fails, through the server.
 	transport := func(dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
@@ -291,14 +309,9 @@ func client(cfg *config) error {
 			TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: time.Minute}}
 	}
 	rt.Start(transport(dns.Dial), transport(cl.DialProxy))
-	mode, over := cfg.Mode, "tcp+udp"
+	mode := cfg.Mode
 	if mode == "" {
 		mode = "pac"
-	}
-	if ht.Enable {
-		over = ht.Host
-	} else if !cfg.UDP {
-		over = "tcp"
 	}
 	logs.Info.Printf("client listening on %s · server %s over %s · %s mode", ln.Addr(), cfg.Server, over, mode)
 	return cl.Serve(ln)

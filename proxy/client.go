@@ -41,6 +41,9 @@ type Client struct {
 	DNS *doh.Resolver
 	// Dial connects to the server for a new session; by default over TCP.
 	Dial func() (net.Conn, error)
+	// OpenTCP connects to address, host:port, through the server. By
+	// default it is a stream on a session (TCP over TCP).
+	OpenTCP func(address string) (net.Conn, error)
 	// OpenUDP opens a UDP association through the server. By default it is
 	// a datagram stream on a session (UDP over TCP).
 	OpenUDP func() (Datagrams, error)
@@ -59,6 +62,13 @@ func NewClient(server string, hs *session.Client, conns int) *Client {
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 		defer cancel()
 		return c.DNS.Dial(ctx, "tcp", server)
+	}
+	c.OpenTCP = func(address string) (net.Conn, error) {
+		a, err := parseHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		return c.open(mux.KindStream, appendAddr(nil, a))
 	}
 	c.OpenUDP = func() (Datagrams, error) { return c.open(mux.KindDatagram, nil) }
 	return c
@@ -205,7 +215,7 @@ func (c *Client) connect(from net.Addr, a addr) (conn net.Conn, err error) {
 		conn, err = c.DNS.Dial(ctx, "tcp", a.String())
 		cancel()
 	default:
-		conn, err = c.open(mux.KindStream, appendAddr(nil, a))
+		conn, err = c.OpenTCP(a.String())
 	}
 	if logs.Debug.On() {
 		logs.Debug.Printf("%v › tcp %v → %v%s", from, a, act, failure(err))
@@ -216,11 +226,7 @@ func (c *Client) connect(from net.Addr, a addr) (conn net.Conn, err error) {
 // DialProxy connects to address through the server, as an http.Transport
 // dials.
 func (c *Client) DialProxy(_ context.Context, _, address string) (net.Conn, error) {
-	a, err := parseHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	return c.open(mux.KindStream, appendAddr(nil, a))
+	return c.OpenTCP(address)
 }
 
 // socks negotiates SOCKS5 without authentication. CONNECT returns the
