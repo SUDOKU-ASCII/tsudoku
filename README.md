@@ -119,25 +119,84 @@ occur together in the byte's grid alone. A hello thus reads as a line of
 jumbled text.
 
 
-## Build
+## Install
+
+Each [release](https://github.com/SUDOKU-ASCII/tsudoku/releases) has a
+binary for Linux, macOS, Windows and OpenBSD, amd64 and arm64, and for
+Android, arm64. On a Linux server:
 
 ```sh
-make                       # or go build ./cmd/tsudoku; Go 1.26 or later
-./tsudoku keygen
+curl -LO https://github.com/SUDOKU-ASCII/tsudoku/releases/latest/download/tsudoku-linux-amd64
+install -m 755 tsudoku-linux-amd64 /usr/local/bin/tsudoku
 ```
 
-`make release` builds for Linux, macOS and Windows, amd64 and arm64, into
-`dist/`; `make test` runs the tests. For a server in Docker, see
-[Docker](#docker).
+To build instead, with Go 1.26 or later:
 
-`keygen` prints a key pair and its credential. Run it once for the server
-and once per user:
+```sh
+make                       # ./tsudoku; or go build ./cmd/tsudoku
+make release               # every platform, into dist/
+make test
+```
+
+For a server in Docker, see [Docker](#docker). Then:
+
+1. Make the keys of the server and of each user (Keys, below).
+2. Write the server's `server.json` (Server), and open its port, TCP and
+   UDP, in the firewall.
+3. Write each user's `client.json` (Client), or hand out its link (Links).
+4. Run `tsudoku -c server.json` on the server and `tsudoku -c
+   client.json` on each client, and point the applications at the
+   client's `listen`, a SOCKS5 and HTTP proxy.
+
+### Keys
+
+`tsudoku keygen` prints a new key pair and the credential of its private
+key. Run it once for the server and once for each user:
 
 ```
-private-key: …   the server's, or the user's
-public-key:  …   the server's goes into clients as server-key
-credential:  …   the user's goes into the server's users
+private-key: …
+public-key:  …
+credential:  …
 ```
+
+| printed | of the server's keygen | of a user's keygen |
+|---|---|---|
+| `private-key` | `private-key` in `server.json` | `private-key` in that user's client |
+| `public-key` | `server-key` in every client | not used |
+| `credential` | not used | `key` of that user in the server's `users` |
+
+The two ends authenticate each other with public keys only, so no secret
+is shared:
+
+- A client knows the server's public key. Only the holder of the server's
+  private key can read its hello and answer it, so a client never talks
+  to an impostor. The server's private key stays in `server.json`; if it
+  leaks, make a new one and give clients the new `server-key`.
+- The server knows each user's credential: the user's public key and UID
+  (the first 8 bytes of SHA-256 of the private key). The UID, masked in the
+  hello, tells the server whose key to check, and only that user's private
+  key passes. A credential cannot be used to connect, so `server.json`
+  holds nothing that lets anyone act as a user.
+- A user's private key stays with that user. If it leaks, block the user
+  or replace its credential; no other user is affected.
+
+### Several users
+
+Each user has a key pair of their own, so each can be limited, counted
+and revoked on its own. For each user:
+
+1. Run `tsudoku keygen`. Better, the user runs it and sends only the
+   credential, so the private key never leaves their machine.
+2. Add the credential to the server's `users`, with an alias for the logs:
+   `{"alias": "carol", "key": "CREDENTIAL"}`.
+3. Give the user the server's address and public key, as a client
+   configuration or its link (`tsudoku link -c carol.json`), which
+   contains the private key, so send it privately.
+4. Restart the server; users are read on start.
+
+To revoke a user, set `"blocked": true` or delete the entry; to replace a
+key, replace the credential. The Docker image does all this with
+`tsudoku-user`.
 
 ## Server
 
@@ -162,6 +221,7 @@ credential:  …   the user's goes into the server's users
 | `fallback` | required | where connections that fail the handshake go |
 | `udp` | `on` | `on`: serve native UDP on the same port; `off`: TCP only |
 | `httpht.enable` | `false` | serve httpht on the same port |
+| `reverse` | | TCP address of the reverse port, such as `:8080`; see Reverse proxy |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
 
@@ -174,6 +234,7 @@ credential:  …   the user's goes into the server's users
 | `bandwidth` | unlimited | `[down, up]` in Mbit/s of payload; `0`: unlimited |
 | `data` | unlimited | GB (10⁹ bytes) on the wire a month, both ways |
 | `blocked` | `false` | refuse the user |
+| `expose` | none | names the user may expose on the reverse port; `"*"`: any |
 
 All of a user's sessions, TCP, httpht and native UDP, share their
 bandwidth and data. The handshake of a blocked user, or of one whose data
@@ -201,12 +262,53 @@ The fallback is `host:port` or an `http://` or `https://` URL (the same as
 | `www.example.com:443` or `https://www.example.com` | that website, TLS and all |
 | `127.0.0.1:8080` | a local web server |
 | `127.0.0.1:22` | port forwarding: SSH |
-| `203.0.113.7:443` | a chain: the next proxy, which answers probes itself |
+| `203.0.113.7:443` | a chain: the next proxy, which answers probes itself; see Chaining servers |
 
 A probe that sends nothing, waiting for the server to speak first, is
 handed over after 1 s, so it hears the fallback's greeting. With httpht
 on, HTTP requests that are not httpht's are passed to the fallback one by
 one, as by a reverse proxy.
+
+### Chaining servers
+
+A server whose fallback is another tsudoku server relays that server's
+clients to it, since their handshakes are ones it cannot verify. It needs
+none of their keys and reads none of their traffic:
+
+```
+client ──► A ──fallback──► B ──► internet
+```
+
+Server A, with users of its own:
+
+```json
+{
+  "listen": ":443",
+  "private-key": "A-PRIVATE-KEY",
+  "users": [{"alias": "alice", "key": "CREDENTIAL-AT-A"}],
+  "fallback": "b.example.com:443"
+}
+```
+
+A client of B dials A, with B's public key:
+
+```json
+{
+  "server": "a.example.com:443",
+  "server-key": "B-PUBLIC-KEY",
+  "private-key": "PRIVATE-KEY-AT-B",
+  "udp": "off"
+}
+```
+
+- Its traffic leaves from B, and counts toward its quotas at B only.
+  Users of A, on the same port, leave from A.
+- Native UDP does not pass a fallback: with `udp` `on` the client's UDP
+  fails, with `force` everything does. With `off`, UDP goes over the TCP
+  session.
+- httpht passes if both A and B have it on: A hands the requests that are
+  not its own to B.
+- A probe of A ends at B's fallback.
 
 ## Client
 
@@ -224,7 +326,7 @@ one, as by a reverse proxy.
 | `server` | | server `host:port`, or the address to dial for `httpht.host` |
 | `server-key` | | server public key; makes the configuration a client's |
 | `private-key` | | user private key |
-| `listen` | `127.0.0.1:1080` | SOCKS5 (TCP and UDP) and HTTP proxy, one port |
+| `listen` | `127.0.0.1:1080`; none with `expose` | SOCKS5 (TCP and UDP) and HTTP proxy, one port |
 | `udp` | `on` | `on`: UDP over native UDP; `off`: over the TCP session; `force`: TCP too over native UDP, without falling back; with httpht, HTTP/3 |
 | `httpht.enable` | `false` | connect over httpht |
 | `httpht.host` | `http://server` | httpht URL prefix |
@@ -232,6 +334,7 @@ one, as by a reverse proxy.
 | `mode` | `pac` | `pac`, `global` or `direct` |
 | `rules` | China lists | see Routing |
 | `dns` | see DNS | DNS over HTTPS servers |
+| `expose` | | services to expose, `{"name": "host:port"}`; see Reverse proxy |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
 
@@ -345,6 +448,97 @@ system resolver is used. Set `dns` to use other servers, preferably by IP:
 "dns": ["https://1.1.1.1/dns-query", "https://8.8.4.4/dns-query"]
 ```
 
+## Reverse proxy
+
+A client can expose services of its own network, such as a home's, on
+one port of the server, the reverse port, where anyone reaches them at
+the server's address, without a port opened at home. The home client
+connects to the server as any client does, over tsudoku; visitors speak
+the services' own protocols, HTTP, SSH or Minecraft, and the server
+carries each of their connections to the home client over that session.
+
+```
+browser, ssh, Minecraft ──► 203.0.113.7:8080 ══ tsudoku ══ home client ──► 192.168.1.1:80
+```
+
+The server, at 203.0.113.7, opens a reverse port and allows the user
+names:
+
+```json
+{
+  "listen": ":443",
+  "reverse": ":8080",
+  "private-key": "SERVER-PRIVATE-KEY",
+  "users": [
+    {"alias": "home", "key": "USER-CREDENTIAL",
+     "expose": ["/music", "/", "ssh", "minecraft"]}
+  ],
+  "fallback": "www.example.com:443"
+}
+```
+
+The home client maps those names to services:
+
+```json
+{
+  "server": "203.0.113.7:443",
+  "server-key": "SERVER-PUBLIC-KEY",
+  "private-key": "USER-PRIVATE-KEY",
+  "expose": {
+    "/music": "127.0.0.1:4533",
+    "/": "192.168.1.1:80",
+    "ssh": "192.168.1.10:22",
+    "minecraft": "192.168.1.20:25565"
+  }
+}
+```
+
+| visitor | reaches |
+|---|---|
+| `http://203.0.113.7:8080/music/` | Navidrome, with `ND_BASEURL=/music` |
+| `http://203.0.113.7:8080/` | OpenWrt's LuCI |
+| `ssh -p 8080 user@203.0.113.7` | the SSH server |
+| Minecraft, server `203.0.113.7:8080` | the Minecraft server |
+
+The server tells the protocols apart by their first bytes. A name is one
+of:
+
+| name | takes |
+|---|---|
+| `/music` | HTTP requests under the path `/music` |
+| `/` | any other HTTP request |
+| `ssh` | SSH connections |
+| `minecraft` | Minecraft connections (Java edition) |
+| `music.example.com` | HTTP requests for that host, given a domain |
+| `music.example.com/app` | HTTP requests for that host under the path `/app` |
+
+HTTP is routed request by request, so one connection can reach several
+services: to the longest matching host and path, then host, then path
+alone, then `/`. Paths match at `/` boundaries: `/music` takes
+`/music/x` but not `/musicbox`. A service under a path must be told its
+path, as Navidrome by `ND_BASEURL`; one that cannot be, such as LuCI,
+takes `/`, or a domain of its own. Requests carry `X-Forwarded-For` with
+the visitor's address. A request for no exposed name gets `404`, and
+another protocol is closed.
+
+- The reverse port is plain HTTP: no TLS, so what visitors send to HTTP
+  services, passwords included, crosses the internet in the clear. SSH is
+  encrypted by itself.
+- SSH and Minecraft name no service, so a server has one `ssh` and one
+  `minecraft`.
+- Minecraft is the Java edition, over TCP. Bedrock, over UDP, is not
+  supported.
+- The home client needs no `listen`: with `expose` and no `listen` it is
+  not a proxy. Give it a `listen` to have both.
+- The home client keeps a session for its names over TCP, or httpht if
+  enabled, and reconnects 1 s after it drops, waiting twice as long after
+  each failure, up to 1 min. If two clients expose the same name, the
+  latest wins.
+- The home client connects only to the addresses in its `expose`; the
+  server cannot reach anything else in its network.
+- Traffic through the reverse port counts toward the user's bandwidth and
+  data.
+
 ## Links
 
 A client configuration is also a link:
@@ -390,6 +584,7 @@ docker logs tsudoku
 | `TSUDOKU_UDP` | `on` | `udp`: `on` or `off` |
 | `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
 | `TSUDOKU_PADDING` | `0` | `padding-rate` |
+| `TSUDOKU_REVERSE` | | `reverse`: a TCP port for the reverse proxy |
 | `TSUDOKU_HOST` | the public IP | the server's name or address in links |
 | `TSUDOKU_HTTPHT_HOST` | | `httpht.host` in links, such as a CDN's URL |
 | `TZ` | UTC | the time zone of the data quotas |

@@ -95,23 +95,77 @@ $t_\uparrow \ne t_\downarrow$，共 $32 \cdot 31 = 992$ 种。数据报中，首
 的盘面中同时出现。因此 hello 读起来像一行杂乱的文字。
 
 
-## 构建
+## 安装
+
+每个 [release](https://github.com/SUDOKU-ASCII/tsudoku/releases) 都附有
+Linux、macOS、Windows、OpenBSD 的 amd64 与 arm64 可执行文件，以及 Android 的
+arm64 可执行文件。在 Linux 服务器上：
 
 ```sh
-make                       # 或 go build ./cmd/tsudoku；需要 Go 1.26 及以上
-./tsudoku keygen
+curl -LO https://github.com/SUDOKU-ASCII/tsudoku/releases/latest/download/tsudoku-linux-amd64
+install -m 755 tsudoku-linux-amd64 /usr/local/bin/tsudoku
 ```
 
-`make release` 为 Linux、macOS、Windows 的 amd64 与 arm64 构建，输出到
-`dist/`；`make test` 运行测试。在 Docker 中运行服务端见 [Docker](#docker)。
+也可以自行构建，需要 Go 1.26 及以上：
 
-`keygen` 打印一对密钥及其凭据。服务端运行一次，每个用户各运行一次：
+```sh
+make                       # 得到 ./tsudoku；或 go build ./cmd/tsudoku
+make release               # 所有平台，输出到 dist/
+make test
+```
+
+在 Docker 中运行服务端见 [Docker](#docker)。之后：
+
+1. 生成服务端与每个用户的密钥（见下文密钥）。
+2. 写好服务端的 `server.json`（见服务端），并在防火墙放行其端口的 TCP 与
+   UDP。
+3. 为每个用户写好 `client.json`（见客户端），或发给他们链接（见链接）。
+4. 在服务端运行 `tsudoku -c server.json`，在各客户端运行 `tsudoku -c
+   client.json`，再把应用的代理设为客户端的 `listen`，即 SOCKS5 与 HTTP
+   代理。
+
+### 密钥
+
+`tsudoku keygen` 打印一对新密钥，以及其私钥对应的凭据。服务端运行一次，
+每个用户各运行一次：
 
 ```
-private-key: …   服务端的，或用户的私钥
-public-key:  …   服务端公钥填入客户端的 server-key
-credential:  …   用户凭据填入服务端的 users
+private-key: …
+public-key:  …
+credential:  …
 ```
+
+| 输出 | 服务端那次 keygen | 某个用户那次 keygen |
+|---|---|---|
+| `private-key` | 填入 `server.json` 的 `private-key` | 填入该用户客户端的 `private-key` |
+| `public-key` | 填入每个客户端的 `server-key` | 不用 |
+| `credential` | 不用 | 填入服务端 `users` 中该用户的 `key` |
+
+两端只凭公钥互相认证，不共享任何秘密：
+
+- 客户端知道服务端的公钥。只有持有服务端私钥者才能读懂 hello 并作答，所以
+  客户端不会和冒充者通信。服务端私钥只留在 `server.json` 里；一旦泄露，生成
+  新的，并把新的 `server-key` 发给各客户端。
+- 服务端知道每个用户的凭据：用户的公钥和 UID（私钥 SHA-256 的前 8 字节）。
+  hello 中经掩码的 UID 告诉服务端该核对谁的密钥，只有该用户的私钥能通过。
+  凭据不能用来连接，所以 `server.json` 中没有任何能让人冒充用户的东西。
+- 用户私钥只留在该用户手里。一旦泄露，封禁该用户或换掉其凭据即可，其他用户
+  不受影响。
+
+### 多用户
+
+每个用户各有一对密钥，因此可以分别限速、计量和吊销。对每个用户：
+
+1. 运行 `tsudoku keygen`。更好的做法是由用户自己运行，只把凭据发来，私钥
+   就不会离开用户的机器。
+2. 把凭据加入服务端的 `users`，并起一个用于日志的别名：
+   `{"alias": "carol", "key": "凭据"}`。
+3. 把服务端地址与公钥发给用户，可以是客户端配置或其链接
+   （`tsudoku link -c carol.json`）；其中含有私钥，须私下发送。
+4. 重启服务端；用户在启动时读取。
+
+吊销用户就设 `"blocked": true` 或删除该项；换密钥就替换凭据。Docker 镜像
+用 `tsudoku-user` 完成这些步骤。
 
 ## 服务端
 
@@ -136,6 +190,7 @@ credential:  …   用户凭据填入服务端的 users
 | `fallback` | 必填 | 握手失败的连接交给谁 |
 | `udp` | `on` | `on`：在同一端口提供原生 UDP；`off`：只有 TCP |
 | `httpht.enable` | `false` | 在同一端口提供 httpht |
+| `reverse` | | 反代端口的 TCP 地址，如 `:8080`；见反向代理 |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
 | `log` | `info` | `error`、`warn`、`info` 或 `debug` |
 
@@ -148,6 +203,7 @@ credential:  …   用户凭据填入服务端的 users
 | `bandwidth` | 不限 | `[下行, 上行]`，单位 Mbit/s，按载荷计；`0` 为不限 |
 | `data` | 不限 | 每月线上流量，单位 GB（10⁹ 字节），双向合计 |
 | `blocked` | `false` | 拒绝该用户 |
+| `expose` | 无 | 该用户可在反代端口上暴露的名字；`"*"` 为任意 |
 
 一个用户的所有会话（TCP、httpht 与原生 UDP）共享其带宽与流量。被封禁或
 流量用尽的用户，其握手与未知用户一样交给 fallback；流量用尽时，该用户
@@ -170,11 +226,50 @@ fallback 可以是 `host:port`，或 `http://`、`https://` URL（等同
 | `www.example.com:443` 或 `https://www.example.com` | 该网站，包括 TLS |
 | `127.0.0.1:8080` | 本机 Web 服务 |
 | `127.0.0.1:22` | 端口转发：SSH |
-| `203.0.113.7:443` | 链式：下一跳代理，由它自己回应探测 |
+| `203.0.113.7:443` | 链式：下一跳代理，由它自己回应探测；见链式代理 |
 
 不发任何字节、等服务端先开口的探测，1 s 后即交给 fallback，于是听到的是
 fallback 的问候。开启 httpht 时，不属于 httpht 的 HTTP 请求逐个交给
 fallback，如同反向代理。
+
+### 链式代理
+
+服务端的 fallback 若是另一个 tsudoku 服务端，它就把那个服务端的客户端转发
+过去，因为这些握手它无法验证。它不需要那些客户端的任何密钥，也读不到它们
+的流量：
+
+```
+客户端 ──► A ──fallback──► B ──► 互联网
+```
+
+服务端 A，有它自己的用户：
+
+```json
+{
+  "listen": ":443",
+  "private-key": "A 的私钥",
+  "users": [{"alias": "alice", "key": "A 上的用户凭据"}],
+  "fallback": "b.example.com:443"
+}
+```
+
+B 的客户端连接 A，用 B 的公钥：
+
+```json
+{
+  "server": "a.example.com:443",
+  "server-key": "B 的公钥",
+  "private-key": "B 上的用户私钥",
+  "udp": "off"
+}
+```
+
+- 它的流量从 B 出去，只计入它在 B 上的配额。同一端口上 A 自己的用户从 A
+  出去。
+- 原生 UDP 过不了 fallback：`udp` 为 `on` 时客户端的 UDP 不通，为 `force`
+  时全部不通。为 `off` 时 UDP 经 TCP 会话承载。
+- A 与 B 都开启 httpht 时，httpht 也能通过：A 把不属于自己的请求交给 B。
+- 对 A 的探测，最终看到的是 B 的 fallback。
 
 ## 客户端
 
@@ -192,7 +287,7 @@ fallback，如同反向代理。
 | `server` | | 服务端 `host:port`，或 `httpht.host` 实际拨号的地址 |
 | `server-key` | | 服务端公钥；有它即为客户端配置 |
 | `private-key` | | 用户私钥 |
-| `listen` | `127.0.0.1:1080` | SOCKS5（TCP 与 UDP）和 HTTP 代理，同一端口 |
+| `listen` | `127.0.0.1:1080`；有 `expose` 时为无 | SOCKS5（TCP 与 UDP）和 HTTP 代理，同一端口 |
 | `udp` | `on` | `on`：UDP 走原生 UDP；`off`：走 TCP 会话；`force`：TCP 也走原生 UDP，不回落；配合 httpht 则走 HTTP/3 |
 | `httpht.enable` | `false` | 经 httpht 连接 |
 | `httpht.host` | `http://server` | httpht 的 URL 前缀 |
@@ -200,6 +295,7 @@ fallback，如同反向代理。
 | `mode` | `pac` | `pac`、`global` 或 `direct` |
 | `rules` | 中国大陆列表 | 见分流 |
 | `dns` | 见 DNS | DNS over HTTPS 服务器 |
+| `expose` | | 要暴露的服务，`{"名字": "host:port"}`；见反向代理 |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
 | `log` | `info` | `error`、`warn`、`info` 或 `debug` |
 
@@ -295,6 +391,86 @@ GitHub 上的列表还会从 `raw.githubusercontent.com` 获取。
 "dns": ["https://1.1.1.1/dns-query", "https://8.8.4.4/dns-query"]
 ```
 
+## 反向代理
+
+客户端可以把它所在网络（例如家里）的服务暴露在服务端的一个端口上，即反代
+端口，任何人都能经服务端的地址访问它们，家里无需开放端口。家里的客户端像
+任何客户端一样经 tsudoku 连接服务端；访客说的是服务本身的协议，HTTP、SSH
+或 Minecraft，服务端把访客的每个连接经这个会话送到家里的客户端。
+
+```
+浏览器、ssh、Minecraft ──► 203.0.113.7:8080 ══ tsudoku ══ 家里的客户端 ──► 192.168.1.1:80
+```
+
+服务端（203.0.113.7）开一个反代端口，并允许该用户使用的名字：
+
+```json
+{
+  "listen": ":443",
+  "reverse": ":8080",
+  "private-key": "服务端私钥",
+  "users": [
+    {"alias": "home", "key": "用户凭据",
+     "expose": ["/music", "/", "ssh", "minecraft"]}
+  ],
+  "fallback": "www.example.com:443"
+}
+```
+
+家里的客户端把这些名字对应到服务：
+
+```json
+{
+  "server": "203.0.113.7:443",
+  "server-key": "服务端公钥",
+  "private-key": "用户私钥",
+  "expose": {
+    "/music": "127.0.0.1:4533",
+    "/": "192.168.1.1:80",
+    "ssh": "192.168.1.10:22",
+    "minecraft": "192.168.1.20:25565"
+  }
+}
+```
+
+| 访客 | 到达 |
+|---|---|
+| `http://203.0.113.7:8080/music/` | Navidrome，需设 `ND_BASEURL=/music` |
+| `http://203.0.113.7:8080/` | OpenWrt 的 LuCI |
+| `ssh -p 8080 user@203.0.113.7` | SSH 服务器 |
+| Minecraft，服务器地址 `203.0.113.7:8080` | Minecraft 服务器 |
+
+服务端凭头几个字节区分协议。名字可以是：
+
+| 名字 | 接收 |
+|---|---|
+| `/music` | 路径在 `/music` 之下的 HTTP 请求 |
+| `/` | 其余所有 HTTP 请求 |
+| `ssh` | SSH 连接 |
+| `minecraft` | Minecraft 连接（Java 版） |
+| `music.example.com` | 发往该主机的 HTTP 请求，有域名时可用 |
+| `music.example.com/app` | 发往该主机、路径在 `/app` 之下的 HTTP 请求 |
+
+HTTP 请求逐个路由，因此一个连接可以访问多个服务：先找最长匹配的主机加
+路径，再找主机，再找单独的路径，最后是 `/`。路径按 `/` 边界匹配：`/music`
+接收 `/music/x`，不接收 `/musicbox`。放在路径下的服务须告诉它这个路径，
+如 Navidrome 的 `ND_BASEURL`；不能设置的，如 LuCI，就放在 `/`，或给它一个
+自己的域名。请求带有 `X-Forwarded-For`，即访客地址。没有对应名字的 HTTP
+请求得到 `404`，其他协议直接关闭。
+
+- 反代端口是明文 HTTP，没有 TLS：访客发给 HTTP 服务的内容，包括密码，以
+  明文穿过互联网。SSH 自身是加密的。
+- SSH 与 Minecraft 不指明服务名，所以一个服务端只有一个 `ssh` 和一个
+  `minecraft`。
+- Minecraft 指 Java 版，走 TCP。基岩版走 UDP，不支持。
+- 家里的客户端不需要 `listen`：有 `expose` 而没有 `listen` 时，它不当代理。
+  同时写上 `listen` 则两者兼有。
+- 家里的客户端为这些名字保持一个会话，走 TCP，或在启用时走 httpht；断开后
+  1 s 重连，每失败一次等待加倍，最长 1 min。两个客户端暴露同一名字时，以
+  后者为准。
+- 家里的客户端只连接其 `expose` 中的地址；服务端无法访问其网络中的其他东西。
+- 经反代端口的流量计入该用户的带宽与流量。
+
 ## 链接
 
 客户端配置也可以是一个链接：
@@ -338,6 +514,7 @@ docker logs tsudoku
 | `TSUDOKU_UDP` | `on` | `udp`：`on` 或 `off` |
 | `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
 | `TSUDOKU_PADDING` | `0` | `padding-rate` |
+| `TSUDOKU_REVERSE` | | `reverse`：反向代理的 TCP 端口 |
 | `TSUDOKU_HOST` | 公网 IP | 链接中服务端的域名或地址 |
 | `TSUDOKU_HTTPHT_HOST` | | 链接中的 `httpht.host`，如 CDN 的 URL |
 | `TZ` | UTC | 流量配额所用的时区 |
