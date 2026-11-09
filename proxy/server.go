@@ -27,6 +27,7 @@ type Server struct {
 	dialer   net.Dialer
 	fallback *Fallback
 	web      conns // HTTP connections, when served
+	exposed  exposed
 }
 
 // NewServer returns a server whose failed connections go to fallback, nil
@@ -88,17 +89,19 @@ func (s *Server) serveConn(c net.Conn) {
 			logs.Debug.Printf("%s · session ends: %v", who, err)
 			return
 		}
-		go s.serveStream(st, who)
+		go s.serveStream(st, sess, u, who)
 	}
 }
 
-func (s *Server) serveStream(st *mux.Stream, who string) {
+func (s *Server) serveStream(st *mux.Stream, sess *mux.Session, u *users.User, who string) {
 	switch st.Kind() {
 	case mux.KindStream:
 		s.connect(st, st.Addr(), who)
 	case mux.KindDatagram:
 		logs.Debug.Printf("%s · udp", who)
 		ServeDatagrams(st)
+	case mux.KindExpose:
+		s.expose(st, sess, u)
 	default: // a kind from a later version
 		st.Close()
 	}

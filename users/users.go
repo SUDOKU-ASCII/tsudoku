@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,7 @@ type Config struct {
 	Bandwidth []float64 `json:"bandwidth,omitempty"` // [down, up] Mbit/s of payload; 0: unlimited
 	Data      float64   `json:"data,omitempty"`      // GB (1e9 bytes) on the wire a month; 0: unlimited
 	Blocked   bool      `json:"blocked,omitempty"`
+	Expose    []string  `json:"expose,omitempty"` // names the user may expose on the reverse proxy; "*": any
 }
 
 // ErrDenied is the error of a user who is blocked or has used up the quota.
@@ -48,6 +50,7 @@ type User struct {
 	alias    string
 	uid      string // hex
 	blocked  bool
+	expose   []string
 	down, up *bucket
 	limit    uint64        // bytes a month; 0: unlimited
 	used     atomic.Uint64 // wire bytes this month
@@ -66,7 +69,7 @@ func New(cfgs []Config) (*Users, error) {
 		if len(c.Bandwidth) != 0 && len(c.Bandwidth) != 2 {
 			return nil, fmt.Errorf("users[%d]: bandwidth: not [down, up]", i)
 		}
-		u := &User{alias: c.Alias, uid: hex.EncodeToString(uid[:]), blocked: c.Blocked, limit: uint64(c.Data * 1e9)}
+		u := &User{alias: c.Alias, uid: hex.EncodeToString(uid[:]), blocked: c.Blocked, expose: c.Expose, limit: uint64(c.Data * 1e9)}
 		if u.alias == "" {
 			u.alias = u.uid
 		}
@@ -102,6 +105,20 @@ func (u *User) String() string {
 		return "-"
 	}
 	return u.alias
+}
+
+// MayExpose reports whether the user may expose name on the reverse proxy.
+// A nil *User may expose any.
+func (u *User) MayExpose(name string) bool {
+	if u == nil {
+		return true
+	}
+	for _, e := range u.expose {
+		if e == "*" || strings.EqualFold(e, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // Count charges n wire bytes and reports whether the quota is used up,

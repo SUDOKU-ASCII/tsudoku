@@ -45,13 +45,15 @@ type config struct {
 
 	Users    []users.Config `json:"users,omitempty"`    // server
 	Fallback string         `json:"fallback,omitempty"` // server: host:port or http(s) URL for probes
+	Reverse  string         `json:"reverse,omitempty"`  // server: the reverse port, where exposed names are served
 
-	Server    string   `json:"server,omitempty"`     // client: server host:port, or where to reach httpht.host
-	ServerKey string   `json:"server-key,omitempty"` // client: server public key
-	Conns     int      `json:"conns,omitempty"`      // client: sessions in the pool
-	Mode      string   `json:"mode,omitempty"`       // client: pac, global or direct
-	Rules     []string `json:"rules,omitempty"`      // client: lists and rules; absent: route.Default
-	DNS       []string `json:"dns,omitempty"`        // client: DoH servers; absent: doh.Servers
+	Server    string            `json:"server,omitempty"`     // client: server host:port, or where to reach httpht.host
+	ServerKey string            `json:"server-key,omitempty"` // client: server public key
+	Conns     int               `json:"conns,omitempty"`      // client: sessions in the pool
+	Mode      string            `json:"mode,omitempty"`       // client: pac, global or direct
+	Rules     []string          `json:"rules,omitempty"`      // client: lists and rules; absent: route.Default
+	DNS       []string          `json:"dns,omitempty"`        // client: DoH servers; absent: doh.Servers
+	Expose    map[string]string `json:"expose,omitempty"`     // client: name: host:port, served on the server's reverse port
 }
 
 type httphtConfig struct {
@@ -229,6 +231,14 @@ func run(cfg *config, path string) error {
 	}()
 	srv := proxy.NewServer(hs, fb, web)
 	srv.Users = us
+	if cfg.Reverse != "" {
+		rln, err := (&net.ListenConfig{KeepAlive: doh.KeepAlive}).Listen(context.Background(), "tcp", cfg.Reverse)
+		if err != nil {
+			return err
+		}
+		logs.Info.Printf("reverse port on %s", rln.Addr())
+		go func() { fatal(srv.ServeReverse(rln)) }()
+	}
 	if ht != nil {
 		go srv.Serve(ht)
 	}
@@ -273,6 +283,8 @@ func client(cfg *config) error {
 		}
 		cfg.Server = net.JoinHostPort(u.Hostname(), port)
 	}
+	// A client that exposes names serves no proxy unless it has a listen.
+	serve := cfg.Listen != "" || len(cfg.Expose) == 0
 	if cfg.Listen == "" {
 		cfg.Listen = clientListen
 	}
@@ -284,9 +296,11 @@ func client(cfg *config) error {
 	if err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return err
+	var ln net.Listener
+	if serve {
+		if ln, err = net.Listen("tcp", cfg.Listen); err != nil {
+			return err
+		}
 	}
 	dns := doh.New(cfg.DNS)
 	cl := proxy.NewClient(cfg.Server, hc, cfg.Conns)
@@ -307,6 +321,19 @@ func client(cfg *config) error {
 		cl.OpenUDP = cl.DialUDP
 	case cfg.UDP == "force":
 		cl.OpenTCP, cl.OpenUDP = cl.DialTCP, cl.DialUDP
+	}
+	if len(cfg.Expose) > 0 {
+		if err := cl.Expose(cfg.Expose); err != nil {
+			return err
+		}
+	}
+	if !serve {
+		via := "tcp" // exposes take a session, whatever udp says
+		if ht.Enable {
+			via = ht.Host
+		}
+		logs.Info.Printf("client exposing to server %s over %s", cfg.Server, via)
+		select {}
 	}
 	// Lists are fetched directly, and if that fails, through the server.
 	transport := func(dial func(context.Context, string, string) (net.Conn, error)) *http.Client {

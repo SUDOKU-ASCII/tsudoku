@@ -31,7 +31,7 @@ type Client struct {
 	next   atomic.Uint32
 	quicMu sync.Mutex
 	quic   *quicConn      // native UDP
-	down   [2]atomic.Bool // the last session, or native UDP, failed to start
+	down   [3]atomic.Bool // the last session, native UDP, or exposes failed to start
 
 	// Router routes targets; nil sends all through the server.
 	Router *route.Router
@@ -142,6 +142,7 @@ func (c *Client) dial() (*session.Conn, error) {
 const (
 	waySession = iota
 	wayUDP
+	wayExpose
 )
 
 // reached logs when a way to the server starts to fail, and when it works
@@ -149,7 +150,7 @@ const (
 // verifies: a server that does not take the client's hello passes it to
 // its fallback, whose answer fails to verify.
 func (c *Client) reached(way int, err error) {
-	name := [...]string{"session", "native UDP"}[way]
+	name := [...]string{"session", "native UDP", "exposes"}[way]
 	if err != nil {
 		if !c.down[way].Swap(true) {
 			logs.Warn.Printf("server %s › %s: %v", c.server, name, err)

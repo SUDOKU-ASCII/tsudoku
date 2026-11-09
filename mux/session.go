@@ -26,9 +26,10 @@ const (
 	retireAfter   = time.Minute      // see Open
 )
 
-// Session multiplexes streams over one connection. Only the client opens
-// streams; client stream ids are odd, even ids are reserved for streams the
-// server may open in a later version.
+// Session multiplexes streams over one connection. The client opens
+// streams with odd ids. The server opens streams with even ids, and only on
+// a session that accepts them (see ClientAccepting), where the client has
+// exposed names to it.
 //
 // One writer goroutine owns the connection's write side. Each write takes
 // the urgent frames (control frames and datagrams) first, then data frames
@@ -61,10 +62,14 @@ type Session struct {
 	closing  atomic.Int64 // the ping on whose pong a retired session ends
 }
 
-func Client(conn io.ReadWriteCloser) *Session { return newSession(conn, true) }
-func Server(conn io.ReadWriteCloser) *Session { return newSession(conn, false) }
+func Client(conn io.ReadWriteCloser) *Session { return newSession(conn, true, false) }
+func Server(conn io.ReadWriteCloser) *Session { return newSession(conn, false, true) }
 
-func newSession(conn io.ReadWriteCloser, client bool) *Session {
+// ClientAccepting returns a client session that also accepts the streams
+// the server opens.
+func ClientAccepting(conn io.ReadWriteCloser) *Session { return newSession(conn, true, true) }
+
+func newSession(conn io.ReadWriteCloser, client, accept bool) *Session {
 	s := &Session{
 		conn:    conn,
 		client:  client,
@@ -74,6 +79,9 @@ func newSession(conn io.ReadWriteCloser, client bool) *Session {
 		wake:    make(chan struct{}, 1),
 	}
 	if !client {
+		s.nextID = 2
+	}
+	if accept {
 		s.accepts = make(chan *Stream, acceptBacklog)
 	}
 	s.empty = nanotime()
@@ -114,7 +122,7 @@ func (s *Session) Open(kind byte, addr []byte) (*Stream, error) {
 	return st, nil
 }
 
-// Accept returns the next stream the client opened.
+// Accept returns the next stream the peer opened.
 func (s *Session) Accept() (*Stream, error) {
 	select {
 	case st := <-s.accepts:
@@ -338,7 +346,8 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 		}
 		return nil
 	case frameOpen:
-		if s.client || id&1 == 0 || len(p) == 0 {
+		// The peer's ids have the other parity than ours.
+		if s.accepts == nil || id&1 == s.nextID&1 || len(p) == 0 {
 			return errProtocol
 		}
 		s.mu.Lock()

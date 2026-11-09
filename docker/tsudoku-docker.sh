@@ -41,6 +41,7 @@ init() {
 	case ${TSUDOKU_UDP:-on} in on | off) ;; *) die "TSUDOKU_UDP: on or off" ;; esac
 	case ${TSUDOKU_HTTPHT:-false} in true | false) ;; *) die "TSUDOKU_HTTPHT: true or false" ;; esac
 	echo "${TSUDOKU_PADDING:-0}" | grep -Eq '^[0-9]*\.?[0-9]+$' || die "TSUDOKU_PADDING: a number in [0, 1]"
+	echo "${TSUDOKU_REVERSE:-0}" | grep -Eq '^[0-9]+$' || die "TSUDOKU_REVERSE: a port"
 	mkdir -p "$dir/clients"
 	# shellcheck disable=SC2046 # private key, public key, credential
 	set -- $(tsudoku keygen | awk '{print $2}')
@@ -49,10 +50,11 @@ init() {
 	server=$server.new
 	jq -n --arg listen ":${TSUDOKU_PORT:-443}" --arg key "$1" --arg fallback "$TSUDOKU_FALLBACK" \
 		--arg udp "${TSUDOKU_UDP:-on}" --argjson httpht "${TSUDOKU_HTTPHT:-false}" \
-		--argjson padding "${TSUDOKU_PADDING:-0}" '
+		--argjson padding "${TSUDOKU_PADDING:-0}" --argjson reverse "${TSUDOKU_REVERSE:-0}" '
 		{listen: $listen, "private-key": $key, users: [], fallback: $fallback, udp: $udp}
 		+ if $httpht then {httpht: {enable: true}} else {} end
-		+ if $padding != 0 then {"padding-rate": $padding} else {} end' >"$server"
+		+ if $padding != 0 then {"padding-rate": $padding} else {} end
+		+ if $reverse != 0 then {reverse: ":\($reverse)"} else {} end' >"$server"
 	for a in $aliases; do add "$a"; done
 	mv "$server" "$final"
 	server=$final

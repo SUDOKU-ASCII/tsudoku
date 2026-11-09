@@ -171,3 +171,36 @@ func TestSilentPeer(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// TestServerOpens: the server opens even ids on a client that accepts
+// streams; a client that does not takes such an open as a violation.
+func TestServerOpens(t *testing.T) {
+	a, b := net.Pipe()
+	c, s := ClientAccepting(a), Server(b)
+	t.Cleanup(func() { c.Close(); s.Close() })
+	go func() {
+		st, err := c.Accept()
+		if err != nil {
+			return
+		}
+		io.Copy(st, st)
+		st.CloseWrite()
+	}()
+	st, err := s.Open(KindStream, []byte("name"))
+	if err != nil || st.id != 2 {
+		t.Fatal("open", err, st.id)
+	}
+	st.Write([]byte("ping"))
+	st.CloseWrite()
+	if got, err := io.ReadAll(st); err != nil || string(got) != "ping" {
+		t.Fatalf("echo %q, %v", got, err)
+	}
+
+	c, s = sessions(t)
+	s.Open(KindStream, nil)
+	select {
+	case <-c.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a client that accepts nothing took a stream")
+	}
+}

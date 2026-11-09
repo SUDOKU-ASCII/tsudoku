@@ -1,0 +1,428 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/SUDOKU-ASCII/tsudoku/internal/logs"
+	"github.com/SUDOKU-ASCII/tsudoku/mux"
+	"github.com/SUDOKU-ASCII/tsudoku/users"
+)
+
+// The reverse proxy: a client exposes names, each a service on its side,
+// and the server's reverse port takes connections for those names in the
+// services' own protocols, carrying each over a stream the server opens on
+// the client's session.
+//
+// A name is a host, a host and a path prefix (example.com/music), a path
+// prefix alone (/music, or / for all HTTP), ssh or minecraft. A connection
+// asks for a name by its protocol: HTTP by Host and path, request by
+// request; SSH by its banner, for ssh; Minecraft by its handshake, for
+// minecraft. Others are closed.
+//
+// The client opens a mux.KindExpose stream whose address lists the names,
+// each len(1) | name. The server answers with a byte per name: 0 if it
+// takes it, 1 if not, because the user may not expose it or the server has
+// no reverse port. Until the stream ends, the server opens streams of
+// mux.KindStream whose address is len(1) | name | the visitor's address,
+// and the client connects them to the name's service.
+
+const sniffTimeout = 30 * time.Second
+
+var errName = errors.New("proxy: a name is a host, a host and path, a path, or ssh, of 1 to 255 bytes")
+
+// exposeName returns name as the server looks it up: the host in lower
+// case, without a trailing slash on the path, except for / itself.
+func exposeName(name string) (string, error) {
+	if name == "" {
+		return "", errName
+	}
+	host, path, _ := strings.Cut(name, "/")
+	if path = strings.TrimRight(path, "/"); path != "" || host == "" {
+		path = "/" + path
+	}
+	name = strings.ToLower(host) + path
+	if len(name) > 255 || strings.ContainsAny(host, " :") {
+		return "", errName
+	}
+	return name, nil
+}
+
+func appendNames(b []byte, names []string) []byte {
+	for _, n := range names {
+		b = append(append(b, byte(len(n))), n...)
+	}
+	return b
+}
+
+func parseNames(b []byte) (names []string) {
+	for len(b) > 0 {
+		n := int(b[0])
+		if n == 0 || len(b) < 1+n {
+			return nil
+		}
+		names, b = append(names, string(b[1:1+n])), b[1+n:]
+	}
+	return names
+}
+
+// exposed maps the names exposed to the sessions that serve them, the
+// latest session of a name winning. It takes no names until it has a map,
+// made when the reverse port opens.
+type exposed struct {
+	mu sync.Mutex
+	m  map[string]*mux.Session
+}
+
+func (e *exposed) add(name string, sess *mux.Session) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.m != nil {
+		e.m[name] = sess
+	}
+	return e.m != nil
+}
+
+func (e *exposed) remove(names []string, sess *mux.Session) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, n := range names {
+		if e.m[n] == sess {
+			delete(e.m, n)
+		}
+	}
+}
+
+func (e *exposed) get(name string) *mux.Session {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.m[name]
+}
+
+// route returns the name an HTTP request for host and path asks for: the
+// longest exposed host and path prefix, else path prefix alone.
+func (e *exposed) route(host, path string) (string, *mux.Session) {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(host)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, h := range [2]string{host, ""} {
+		for p := path; ; p = p[:strings.LastIndexByte(p, '/')] {
+			n := h + p
+			if n == "" {
+				n = "/"
+			}
+			if sess := e.m[n]; sess != nil {
+				return n, sess
+			}
+			if p == "" {
+				break
+			}
+		}
+	}
+	return "", nil
+}
+
+// expose takes the names a client exposes on st for as long as st stays
+// open.
+func (s *Server) expose(st *mux.Stream, sess *mux.Session, u *users.User) {
+	defer st.Close()
+	names := parseNames(st.Addr())
+	if names == nil {
+		return
+	}
+	reply := make([]byte, len(names))
+	var taken []string
+	for i, n := range names {
+		if c, err := exposeName(n); err != nil || c != n || !u.MayExpose(n) || !s.exposed.add(n, sess) {
+			reply[i] = 1
+			continue
+		}
+		taken = append(taken, n)
+	}
+	defer s.exposed.remove(taken, sess)
+	if len(taken) > 0 {
+		logs.Info.Printf("%v › exposes %s", u, strings.Join(taken, ", "))
+	}
+	if len(taken) < len(names) {
+		logs.Warn.Printf("%v › refused: %s: not a name, not in the user's expose, or no reverse port", u, refused(names, reply))
+	}
+	if _, err := st.Write(reply); err == nil {
+		io.Copy(io.Discard, st) // until the client withdraws, or the session ends
+	}
+	logs.Debug.Printf("%v › exposes no more %s", u, strings.Join(taken, ", "))
+}
+
+func refused(names []string, reply []byte) string {
+	var r []string
+	for i, n := range names {
+		if reply[i] != 0 {
+			r = append(r, n)
+		}
+	}
+	return strings.Join(r, ", ")
+}
+
+// ServeReverse serves the reverse port on ln until ln fails.
+func (s *Server) ServeReverse(ln net.Listener) error {
+	s.exposed.mu.Lock()
+	if s.exposed.m == nil {
+		s.exposed.m = make(map[string]*mux.Session)
+	}
+	s.exposed.mu.Unlock()
+	web := make(conns)
+	go (&http.Server{Handler: s.reverseHTTP(), ReadHeaderTimeout: sniffTimeout,
+		IdleTimeout: 2 * time.Minute, ErrorLog: quiet}).Serve(web)
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		go s.reverse(c, web)
+	}
+}
+
+// reverse takes a connection to the reverse port to the service it asks
+// for, by its protocol.
+func (s *Server) reverse(c net.Conn, web conns) {
+	c.SetReadDeadline(time.Now().Add(sniffTimeout))
+	r := bufio.NewReader(c)
+	b, err := r.Peek(8)
+	var name string
+	switch {
+	case err != nil:
+	case isHTTP(b):
+		c.SetReadDeadline(time.Time{})
+		web <- &replayed{c, r}
+		return
+	case bytes.HasPrefix(b, []byte("SSH-")):
+		name = "ssh"
+	case isMinecraft(r):
+		name = "minecraft"
+	}
+	var st *mux.Stream
+	if sess := s.exposed.get(name); sess != nil {
+		st, err = sess.Open(mux.KindStream, exposedAddr(name, c.RemoteAddr()))
+	} else if name != "" {
+		err = errors.New("not exposed")
+	}
+	if logs.Debug.On() && name != "" {
+		logs.Debug.Printf("%v › reverse %s%s", c.RemoteAddr(), name, failure(err))
+	}
+	if st == nil {
+		c.Close()
+		return
+	}
+	c.SetReadDeadline(time.Time{})
+	b, _ = r.Peek(r.Buffered())
+	if _, err := st.Write(b); err != nil {
+		c.Close()
+		st.Close()
+		return
+	}
+	relay(c, st)
+}
+
+func exposedAddr(name string, from net.Addr) []byte {
+	b := appendNames(nil, []string{name})
+	var ap netip.AddrPort
+	if a, ok := from.(*net.TCPAddr); ok {
+		ap = a.AddrPort()
+	} else {
+		ap, _ = netip.ParseAddrPort(from.String())
+	}
+	return appendAddr(b, addr{ip: ap.Addr().Unmap(), port: ap.Port()})
+}
+
+// exposedTo is the session and name a request goes to.
+type exposedTo struct {
+	sess *mux.Session
+	name string
+	from net.Addr
+}
+
+// reverseHTTP proxies each request to the name it asks for, over a stream
+// of its own.
+func (s *Server) reverseHTTP() http.Handler {
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetXForwarded()
+			r.Out.URL.Scheme, r.Out.URL.Host = "http", r.In.Host
+		},
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				to := ctx.Value(exposedTo{}).(exposedTo)
+				return to.sess.Open(mux.KindStream, exposedAddr(to.name, to.from))
+			},
+			DisableKeepAlives: true, // a stream costs no round trip
+		},
+		ErrorLog: quiet,
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name, sess := s.exposed.route(r.Host, r.URL.Path)
+		from, _ := net.ResolveTCPAddr("tcp", r.RemoteAddr)
+		if logs.Debug.On() {
+			logs.Debug.Printf("%v › reverse http %s%s → %s", from, r.Host, r.URL.Path, name)
+		}
+		if sess == nil {
+			http.NotFound(w, r)
+			return
+		}
+		rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), exposedTo{}, exposedTo{sess, name, from})))
+	})
+}
+
+// isMinecraft reports whether r starts with a Minecraft handshake. Its
+// server address is not a name: players mostly give the server's IP.
+func isMinecraft(r *bufio.Reader) bool {
+	b, _ := r.Peek(r.Buffered())
+	l, n := varint(b)
+	if n == 0 || l < 7 || l > 1100 || b[n] != 0 { // id 0, version, address, port, state
+		return false
+	}
+	p, err := r.Peek(n + l)
+	if err != nil {
+		return false
+	}
+	p = p[n+1:]
+	if _, n = varint(p); n == 0 { // protocol version
+		return false
+	}
+	p = p[n:]
+	l, n = varint(p)
+	if n == 0 || l > len(p)-n-3 {
+		return false
+	}
+	state, n := varint(p[n+l+2:])
+	return n != 0 && state >= 1 && state <= 3
+}
+
+// varint decodes a Minecraft VarInt, returning its length too, 0 if b
+// holds none.
+func varint(b []byte) (v, n int) {
+	for i := 0; i < 5 && i < len(b); i++ {
+		v |= int(b[i]&0x7f) << (7 * i)
+		if b[i] < 0x80 {
+			return v, i + 1
+		}
+	}
+	return 0, 0
+}
+
+// Expose serves names, each mapped to a local host:port, to the server's
+// reverse port. It returns at once, serving them on a session of their own
+// that is dialed again whenever it ends.
+func (c *Client) Expose(services map[string]string) error {
+	byName := make(map[string]string, len(services))
+	for n, t := range services {
+		name, err := exposeName(n)
+		if err != nil {
+			return fmt.Errorf("expose: %q: %w", n, err)
+		}
+		if _, _, err := net.SplitHostPort(t); err != nil {
+			return fmt.Errorf("expose: %q: %q is not host:port", n, t)
+		}
+		byName[name] = t
+	}
+	names := slices.Sorted(maps.Keys(byName))
+	go func() {
+		for wait := time.Second; ; wait = min(2*wait, time.Minute) {
+			start := time.Now()
+			err := c.expose(names, byName)
+			c.reached(wayExpose, err)
+			if time.Since(start) > time.Minute { // it worked for a while
+				wait = time.Second
+			}
+			time.Sleep(wait)
+		}
+	}()
+	return nil
+}
+
+// expose serves the names on one session until it ends.
+func (c *Client) expose(names []string, byName map[string]string) error {
+	sc, err := c.dial()
+	if err != nil {
+		return err
+	}
+	sess := mux.ClientAccepting(sc)
+	defer sess.Close()
+	st, err := sess.Open(mux.KindExpose, appendNames(nil, names))
+	if err != nil {
+		return err
+	}
+	reply := make([]byte, len(names))
+	if _, err := io.ReadFull(st, reply); err != nil {
+		if err == mux.ErrReset {
+			return errors.New("the server takes no exposes: is it older than this client?")
+		}
+		return fmt.Errorf("no server hello: %w; are the keys right, and the user neither blocked nor out of data?", err)
+	}
+	var taken []string
+	for i, n := range names {
+		if reply[i] == 0 {
+			taken = append(taken, n)
+		}
+	}
+	if len(taken) == 0 {
+		return fmt.Errorf("refused: %s: not in the user's expose, or no reverse port", refused(names, reply))
+	}
+	c.reached(wayExpose, nil)
+	if len(taken) < len(names) {
+		logs.Warn.Printf("server %s › refused: %s: not in the user's expose, or no reverse port", c.server, refused(names, reply))
+	}
+	logs.Info.Printf("server %s › exposing %s", c.server, strings.Join(taken, ", "))
+	go func() {
+		io.Copy(io.Discard, st) // the server ends the exposes only with the session
+		sess.Close()
+	}()
+	for {
+		st, err := sess.Accept()
+		if err != nil {
+			return fmt.Errorf("exposes end: %w", err)
+		}
+		go serveExposed(st, byName)
+	}
+}
+
+// serveExposed connects a stream the server opened to the service of the
+// name in its address, len(1) | name | the visitor's address.
+func serveExposed(st *mux.Stream, byName map[string]string) {
+	b := st.Addr()
+	var name, target string
+	var from addr
+	err := errAddr
+	if len(b) > 0 && len(b) > int(b[0]) {
+		name = string(b[1 : 1+b[0]])
+		from, _, err = parseAddr(b[1+b[0]:])
+	}
+	target, ok := byName[name]
+	if err != nil || !ok {
+		st.Close()
+		return
+	}
+	t, err := net.DialTimeout("tcp", target, dialTimeout)
+	if logs.Debug.On() {
+		logs.Debug.Printf("%v › %s → %s%s", from, name, target, failure(err))
+	}
+	if err != nil {
+		st.Close()
+		return
+	}
+	relay(st, t)
+}

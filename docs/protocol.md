@@ -8,7 +8,7 @@ implementation where it makes choices that a peer never needs to reproduce.
 
 Contents: Overview · Notation · Sudoku · Stream · ASCII codec · Packed codec ·
 Datagram codec · Padding · Keys · Handshake · Session · tsumux · Proxy ·
-UDP · httpht · Versioning · Threat model · Test vectors.
+Reverse proxy · UDP · httpht · Versioning · Test vectors.
 
 ## Overview
 
@@ -383,17 +383,20 @@ ends the session.
 |---|---|---|---|
 | 0 | byte stream | target | TCP: data, with flow control |
 | 1 | datagram stream | empty | UDP over TCP: dgram, each an `address \| payload` |
+| 2 | expose | names | names served on the server's reverse port; see Reverse proxy |
 
 - **Types.** 0x08..0x7F are reserved; receiving one is a protocol error.
   0x80..0xFF are extensions; receivers that do not know one MUST skip it.
-- **Stream ids.** Only the client opens streams, with odd ids starting at 1
-  and increasing by 2. Even ids are reserved for server-opened streams in a
-  later version. Ping and pong use id 0. An open frame for an id already in
-  use, an even id, or with an empty payload is a protocol error. Frames for
-  unknown ids are ignored, since they race closes.
+- **Stream ids.** The client opens streams with odd ids starting at 1 and
+  increasing by 2. The server opens streams with even ids starting at 2,
+  only as Reverse proxy allows. Ping and pong use id 0. An open frame for
+  an id already in use, an id of the receiver's own parity, an even id on a
+  session where the server may not open streams, or with an empty payload
+  is a protocol error. Frames for unknown ids are ignored, since they race
+  closes.
 - **Kinds.** 0 is a byte stream to the address in the open frame. 1 is a
-  datagram stream; its open address is empty. A server MUST reset a stream
-  of a kind it does not know.
+  datagram stream; its open address is empty. 2 exposes names (see Reverse
+  proxy). A server MUST reset a stream of a kind it does not know.
 - **0-RTT.** Data and datagrams MAY follow an open frame at once. A server
   that cannot take a stream resets it.
 - **Flow control.** Each direction of a byte stream starts with 262144
@@ -481,6 +484,49 @@ server unresolved, so the server's resolver answers it, out of reach of
 local DNS tampering; a direct name is resolved by DNS over HTTPS. Thus
 the rules that send a region's domains direct also decide that only those
 are resolved locally.
+
+## Reverse proxy
+
+A client MAY expose services of its side on the server's reverse port,
+where anyone reaches them in their own protocols. The client names each
+service; the server decides which names a user may take.
+
+- **Expose.** The client opens a kind-2 tsumux stream whose open address
+  lists the names, each `len(1) | name` with `len ≥ 1`. The server answers
+  on the stream with one byte per name, in order: 0 if it takes the name,
+  1 if not. Neither side sends more. The names stay exposed until the
+  stream ends, by a reset or with the session.
+- **Server-opened streams.** While the client has an expose stream open on
+  a session, the server MAY open streams on that session, with even ids.
+  Such a stream is of kind 0; its address is `len(1) | name | address`,
+  where the name is one the server took from this session and the address
+  is the visitor's, in the SOCKS5 encoding, for the client's logs. The
+  client connects the stream to the name's service and relays bytes both
+  ways, or resets it. Data MAY follow the open frame at once.
+- **Native UDP.** Kind 2 is not used on QUIC streams; a server resets it
+  there, as any unknown kind.
+
+| Stream | Opened by | Address | Then |
+|---|---|---|---|
+| expose, kind 2 | client | names, each `len(1) \| name` | server: a byte per name, 0 taken, 1 refused |
+| exposed, kind 0, even id | server | `len(1) \| name \| visitor address` | the service's bytes, both ways |
+
+*Informative.* The reference server takes a name if it is in the form
+below, the user's configuration lists it, or `*`, and the server has a
+reverse port; a later expose of the same name wins. A name is a host in
+lower case, a host and a path prefix (`example.com/music`), a path prefix
+alone (`/music`, or `/` for any), `ssh` or `minecraft`; a path prefix
+other than `/` does not end in `/`. The reverse port is a TCP port of its own. The server
+reads the first bytes of each connection there:
+
+| First bytes | Name |
+|---|---|
+| an HTTP request | per request: the longest exposed host and path prefix, at `/` boundaries, else path prefix alone; `404` for none. Each request goes over a stream of its own, with `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` |
+| `SSH-` | `ssh` |
+| a Minecraft handshake | `minecraft` |
+| anything else | none: the connection is closed |
+
+The bytes read go out with the open frame, or after it.
 
 ## UDP
 
@@ -666,7 +712,7 @@ httpht, UDP associations travel as tsumux datagram streams.
   different major versions fail the handshake, so the server falls back.
 - New capabilities go in hello extensions (ignored when unknown), tsumux
   extension frames 0x80..0xFF (skipped when unknown), new stream kinds,
-  of tsumux and QUIC streams alike (reset when unknown), and server-opened even stream ids.
+  of tsumux and QUIC streams alike (reset when unknown).
 - httpht kinds 2..255 are reserved.
 - Fixed constants are part of version 1:
   - the stream labels;

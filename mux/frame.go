@@ -22,6 +22,7 @@ const (
 const (
 	KindStream   = 0x00 // reliable byte stream (TCP)
 	KindDatagram = 0x01 // unreliable datagrams (UDP)
+	KindExpose   = 0x02 // names the client serves, for the server's reverse proxy
 )
 
 const (

@@ -53,7 +53,7 @@ func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
 	}
 }
 
-// Kind and Addr are what the client passed to Open.
+// Kind and Addr are what the peer passed to Open.
 func (st *Stream) Kind() byte   { return st.kind }
 func (st *Stream) Addr() []byte { return st.addr }
 
