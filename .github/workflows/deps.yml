@@ -1,7 +1,8 @@
 name: deps
 
-# Weekly, or by hand: update the Go modules, and if the tests pass on every
-# platform, commit the update to the branch.
+# Weekly, or by hand: update the Go modules and the toolchain to its latest
+# patch release, and if the tests pass on every platform, commit the update
+# to the branch.
 on:
   schedule:
     - cron: "23 3 * * 1"
@@ -23,6 +24,7 @@ jobs:
       - id: update
         run: |
           go get -u -t ./...
+          go get toolchain@patch
           go mod tidy
           if git diff --quiet; then
             echo changed=false >> "$GITHUB_OUTPUT"
@@ -58,5 +60,5 @@ jobs:
       - run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "deps: update Go modules" -m "$(git diff go.mod | sed -n 's/^+\t//p')"
+          git commit -am "deps: update Go modules and toolchain" -m "$(git diff go.mod | sed -n 's/^+\t//p')"
           git push # fails, rather than overwrites, if the branch has moved
