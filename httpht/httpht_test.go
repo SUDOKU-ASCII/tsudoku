@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +50,47 @@ func TestPushOrder(t *testing.T) {
 	c.Close()
 	if post(kindPull, 1, "") != 404 { // a late pull must not revive the conn
 		t.Fatal("pull after close")
+	}
+}
+
+// slowFirst holds back the first push it carries.
+type slowFirst struct {
+	http.RoundTripper
+	held atomic.Bool
+}
+
+func (s *slowFirst) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.ContentLength > 0 && !s.held.Swap(true) {
+		time.Sleep(300 * time.Millisecond)
+	}
+	return s.RoundTripper.RoundTrip(r)
+}
+
+// TestSlowPush holds one push back while many small writes follow it: the
+// pushes after it must wait, not overrun the server's window.
+func TestSlowPush(t *testing.T) {
+	ht := NewServer("key", nil)
+	srv := httptest.NewServer(ht)
+	defer srv.Close()
+	d := newDialer(srv.URL+"/p", "key", &slowFirst{RoundTripper: http.DefaultTransport})
+	c, _ := d.Dial()
+	defer c.Close()
+	want := bytes.Repeat([]byte("0123456789abcdef"), 4<<10)
+	go func() {
+		for b := want; len(b) > 0; b = b[1<<10:] {
+			c.Write(b[:1<<10])
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	s, err := ht.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	defer time.AfterFunc(5*time.Second, func() { s.Close() }).Stop() // a refused push stalls the conn
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(s, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("push: %v", err)
 	}
 }
 

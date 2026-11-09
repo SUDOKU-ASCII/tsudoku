@@ -620,7 +620,8 @@ exactly those of a TCP session.
   `seq` counts from 0. The server reorders pushes by `seq` within a window
   of 16 and rejects repeats and pushes beyond the window with `400`. The response is
   an empty `200` once the bytes are accepted; the server MAY delay it as
-  backpressure. Clients keep at most 4 pushes in flight.
+  backpressure. Clients keep at most 4 pushes in flight, and send no push
+  16 or more beyond the oldest one not yet answered.
 - **Pull.** The response streams downstream bytes. The server flushes after
   every write and ends the response at a random time in `[20 s, 40 s)`.
   Pull `seq` counts from 0, and a newer pull supersedes an older one. The

@@ -76,7 +76,7 @@ func newDialer(url, serverKey string, t http.RoundTripper) *Dialer {
 // Dial returns a connection at once; requests go out in the background and
 // failures surface on Read and Write.
 func (d *Dialer) Dial() (net.Conn, error) {
-	c := &clientConn{d: d}
+	c := &clientConn{d: d, acks: make(map[uint32]bool)}
 	rand.Read(c.sid[:])
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.cond.L = &c.mu
@@ -99,8 +99,10 @@ type clientConn struct {
 
 	mu   sync.Mutex
 	cond sync.Cond
-	wbuf []byte // written, not yet pushed
-	seq  uint32 // of the next push
+	wbuf []byte          // written, not yet pushed
+	seq  uint32          // of the next push
+	low  uint32          // of the oldest push not yet answered
+	acks map[uint32]bool // answered pushes after low
 	err  error
 }
 
@@ -137,11 +139,12 @@ func (c *clientConn) pullLoop(pw *io.PipeWriter) {
 }
 
 // pushLoop sends whatever has been written, one push at a time; pushers
-// such loops keep that many pushes in flight.
+// such loops keep that many pushes in flight. No push goes past the
+// server's window: should one push be slow, the next ones wait for it.
 func (c *clientConn) pushLoop() {
 	for {
 		c.mu.Lock()
-		for len(c.wbuf) == 0 && c.err == nil {
+		for (len(c.wbuf) == 0 || c.seq-c.low >= window) && c.err == nil {
 			c.cond.Wait()
 		}
 		if c.err != nil {
@@ -161,7 +164,19 @@ func (c *clientConn) pushLoop() {
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
+		c.answered(seq)
 	}
+}
+
+func (c *clientConn) answered(seq uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.acks[seq] = true
+	for c.acks[c.low] {
+		delete(c.acks, c.low)
+		c.low++
+	}
+	c.cond.Broadcast()
 }
 
 func (c *clientConn) fail(err error) {
