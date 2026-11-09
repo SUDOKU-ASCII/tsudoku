@@ -74,9 +74,10 @@ func New(servers []string) *Resolver {
 		cache: make(map[string]*entry)}
 }
 
-// Lookup returns the IPv4 then the IPv6 addresses of host. Names without a
-// dot and .local names are left to the system, and if no server answers,
-// so is the name: a network that blocks DoH may still resolve.
+// Lookup returns the IPv4 addresses of host: IPv6 is not asked for, as a
+// network that routes it badly would slow every dial that tried it. Names
+// without a dot and .local names are left to the system, and if no server
+// answers, so is the name: a network that blocks DoH may still resolve.
 func (r *Resolver) Lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return []netip.Addr{ip.Unmap()}, nil
@@ -134,14 +135,14 @@ func (r *Resolver) store(host string, e *entry) {
 }
 
 func system(ctx context.Context, host string) ([]netip.Addr, error) {
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 	for i, ip := range ips {
 		ips[i] = ip.Unmap()
 	}
 	return ips, err
 }
 
-// resolve asks for A and AAAA at once, from one server after another.
+// resolve asks for A records, from one server after another.
 func (r *Resolver) resolve(host string) ([]netip.Addr, error, time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*queryTimeout)
 	defer cancel()
@@ -152,24 +153,12 @@ func (r *Resolver) resolve(host string) ([]netip.Addr, error, time.Time) {
 	best := int(r.best.Load())
 	a, err := race.First(ctx, len(r.servers), queryStagger, func(ctx context.Context, i int) (answer, error) {
 		s := (best + i) % len(r.servers)
-		var v6 []netip.Addr
-		var ttl6 time.Duration
-		var err6 error
-		done := make(chan struct{})
-		go func() {
-			v6, ttl6, err6 = r.query(ctx, s, host, dnsmessage.TypeAAAA)
-			close(done)
-		}()
-		v4, ttl, err := r.query(ctx, s, host, dnsmessage.TypeA)
-		<-done
-		if err != nil && err6 != nil {
+		ips, ttl, err := r.query(ctx, s, host)
+		if err != nil {
 			return answer{}, err
 		}
 		r.best.Store(int32(s))
-		if err6 == nil && (err != nil || ttl6 < ttl) {
-			ttl = ttl6
-		}
-		return answer{append(v4, v6...), ttl}, nil
+		return answer{ips, ttl}, nil
 	}, nil)
 	if err != nil {
 		ips, err := system(ctx, host)
@@ -181,9 +170,9 @@ func (r *Resolver) resolve(host string) ([]netip.Addr, error, time.Time) {
 	return a.ips, nil, time.Now().Add(min(max(a.ttl, minTTL), maxTTL))
 }
 
-// query asks server s for the records of type t, with ID 0 and a GET, as
+// query asks server s for the A records of host, with ID 0 and a GET, as
 // RFC 8484 suggests so that answers can be cached on the way.
-func (r *Resolver) query(ctx context.Context, s int, host string, t dnsmessage.Type) ([]netip.Addr, time.Duration, error) {
+func (r *Resolver) query(ctx context.Context, s int, host string) ([]netip.Addr, time.Duration, error) {
 	name, err := dnsmessage.NewName(host + ".")
 	if err != nil {
 		return nil, 0, err
@@ -195,7 +184,7 @@ func (r *Resolver) query(ctx context.Context, s int, host string, t dnsmessage.T
 	opt.SetEDNS0(1232, dnsmessage.RCodeSuccess, false)
 	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{RecursionDesired: true})
 	b.StartQuestions()
-	b.Question(dnsmessage.Question{Name: name, Type: t, Class: dnsmessage.ClassINET})
+	b.Question(dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
 	b.StartAdditionals()
 	b.OPTResource(opt, dnsmessage.OPTResource{Options: []dnsmessage.Option{{Code: 12, Data: make([]byte, pad)}}})
 	msg, err := b.Finish()
@@ -236,23 +225,15 @@ func (r *Resolver) query(ctx context.Context, s int, host string, t dnsmessage.T
 		if err != nil {
 			break // the end, or a malformed rest: keep what was read
 		}
-		switch rh.Type {
-		case dnsmessage.TypeA:
-			a, err := p.AResource()
-			if err != nil {
-				return ips, ttl, nil
-			}
-			ips = append(ips, netip.AddrFrom4(a.A))
-		case dnsmessage.TypeAAAA:
-			a, err := p.AAAAResource()
-			if err != nil {
-				return ips, ttl, nil
-			}
-			ips = append(ips, netip.AddrFrom16(a.AAAA).Unmap())
-		default:
+		if rh.Type != dnsmessage.TypeA { // a CNAME, say
 			p.SkipAnswer()
 			continue
 		}
+		a, err := p.AResource()
+		if err != nil {
+			break
+		}
+		ips = append(ips, netip.AddrFrom4(a.A))
 		ttl = min(ttl, time.Duration(rh.TTL)*time.Second)
 	}
 	return ips, ttl, nil

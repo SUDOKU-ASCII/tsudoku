@@ -313,7 +313,9 @@ Cloudflare (1.1.1.1) and Google (8.8.8.8). They are addressed by IP, so
 reaching them resolves nothing in the clear, and their certificates are
 checked. Queries are padded and raced over the servers, the last to
 answer going first, so the nearest reachable server ends up answering
-wherever you are. Answers are cached by TTL. If all servers fail, the
+wherever you are. Only IPv4 addresses are asked for, so that a network
+that routes IPv6 badly does not slow each connection. Answers are cached
+by TTL. If all servers fail, the
 system resolver is used. Set `dns` to use other servers, preferably by IP:
 
 ```json
