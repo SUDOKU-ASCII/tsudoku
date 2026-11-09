@@ -3,15 +3,81 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_call: # by deps, to test updated modules before committing them
+    inputs:
+      deps:
+        description: artifact holding the go.mod and go.sum to test
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest] # amd64, arm64, amd64
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - if: inputs.deps != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.deps }}
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: test -z "$(gofmt -l .)"
+      - if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go test -race ./...
+
+  bench:
+    if: inputs.deps == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - shell: bash
+        run: |
+          go test -run '^$' -bench . -benchmem ./... | tee bench.txt
+          {
+            echo "### Benchmarks, $(go env GOOS)/$(go env GOARCH)"
+            echo
+            sed -n 's/^cpu: //p' bench.txt | head -1
+            echo
+            echo '| benchmark | ns/op | MB/s | B/op | allocs/op |'
+            echo '|---|--:|--:|--:|--:|'
+            awk '/^pkg:/ { pkg = $2; sub(/.*\//, "", pkg) }
+              /^Benchmark/ {
+                delete v
+                for (i = 3; i < NF; i += 2) v[$(i+1)] = $i
+                name = $1; sub(/^Benchmark/, "", name); sub(/-[0-9]+$/, "", name)
+                printf "| %s.%s | %s | %s | %s | %s |\n", pkg, name, v["ns/op"], v["MB/s"], v["B/op"], v["allocs/op"]
+              }' bench.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench
+          path: bench.txt
+
+  vuln:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - if: inputs.deps != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.deps }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

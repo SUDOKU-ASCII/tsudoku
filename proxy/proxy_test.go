@@ -17,7 +17,7 @@ import (
 	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
 
-func listen(t *testing.T) net.Listener {
+func listen(t testing.TB) net.Listener {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +38,7 @@ type env struct {
 	tcpEcho, udpEcho netip.AddrPort
 }
 
-func setup(t *testing.T) env {
+func setup(t testing.TB) env {
 	echo := listen(t)
 	go func() {
 		for {
@@ -121,7 +121,7 @@ func setup(t *testing.T) env {
 		echo.Addr().(*net.TCPAddr).AddrPort(), uc.LocalAddr().(*net.UDPAddr).AddrPort()}
 }
 
-func socksRequest(t *testing.T, proxy string, cmd byte, a addr) (net.Conn, netip.AddrPort) {
+func socksRequest(t testing.TB, proxy string, cmd byte, a addr) (net.Conn, netip.AddrPort) {
 	c, err := net.Dial("tcp", proxy)
 	if err != nil {
 		t.Fatal(err)

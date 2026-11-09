@@ -1,0 +1,8 @@
+# The Go modules are updated by the deps workflow; Dependabot keeps the
+# actions current.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
