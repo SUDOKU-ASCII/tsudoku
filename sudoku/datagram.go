@@ -1,6 +1,10 @@
 package sudoku
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+	"slices"
+)
 
 // Datagram codec (native UDP). A datagram is whole groups of packed symbols
 // and decodes on its own, whatever was lost or reordered before it. Its
@@ -59,45 +63,69 @@ func (d *Datagrams) NewEncoder(paddingRate float64) *DatagramEncoder {
 
 // Append encodes p as one datagram after dst.
 func (e *DatagramEncoder) Append(dst, p []byte) []byte {
-	d, r, pd := e.d, e.r, e.pd
-	var acc uint64 // the open group
-	n := 0         // symbols in it
-	put := func(w uint16) {
-		acc |= uint64(w) << (10 * n)
-		if n++; n == 4 {
-			dst = append(dst, byte(acc), byte(acc>>8), byte(acc>>16), byte(acc>>24), byte(acc>>32))
-			acc, n = 0, 0
-		}
-	}
+	d, r, pd := e.d, e.r, e.pd // in locals, so that they stay in registers
 	var x uint64
 	r, x = r.next()
-	put(projected[d.base][d.grid[byte(x)]])
 	t := d.sel[byte(x)]
-	pad := func() {
+	proj, grid := &projected[t], &d.grid
+	// Symbols are the selector, the data, the pads due (at most rate x
+	// len(p) + 3) and those that align (at most 3); 8 spare bytes let each
+	// group be stored with one 64-bit write.
+	n := 7 + len(p) + int(int64(len(p))*pd.rate>>16)
+	w := len(dst)
+	dst = slices.Grow(dst, (n+3)/4*5+8)
+	buf := dst[:cap(dst)]
+	acc, m := uint64(projected[d.base][grid[byte(x)]]), 1 // the open group, and its symbols
+	for {
+		// The data up to the next pad: into the open group, then whole
+		// groups, then the rest into a new open group.
+		k := min(pd.gap(), len(p))
+		pd = pd.passed(k)
+		q := p[:k]
+		p = p[k:]
+		for ; m != 0 && len(q) > 0; q = q[1:] {
+			acc |= uint64(proj[grid[q[0]]]) << (10 * m)
+			if m++; m == 4 {
+				binary.LittleEndian.PutUint64(buf[w:], acc)
+				w += 5
+				acc, m = 0, 0
+			}
+		}
+		for ; len(q) >= 4; q = q[4:] {
+			binary.LittleEndian.PutUint64(buf[w:], uint64(proj[grid[q[0]]])|uint64(proj[grid[q[1]]])<<10|
+				uint64(proj[grid[q[2]]])<<20|uint64(proj[grid[q[3]]])<<30)
+			w += 5
+		}
+		for _, b := range q {
+			acc |= uint64(proj[grid[b]]) << (10 * m)
+			m++
+		}
+		if len(p) == 0 && m == 0 {
+			break
+		}
+		// A pad, due or to end on a whole group.
 		r, x = r.next()
 		pd = pd.spent(x)
+		var s uint16
 		if i := (x & 0xffffffff) * 768 >> 32; i < 736 {
-			put(nonGrid[t][i])
+			s = nonGrid[t][i]
 		} else {
-			put(projected[t][d.grid[256+i-736]])
+			s = proj[grid[256+i-736]]
 		}
-	}
-	for _, b := range p {
-		for pd.gap() == 0 {
-			pad()
+		acc |= uint64(s) << (10 * m)
+		if m++; m == 4 {
+			binary.LittleEndian.PutUint64(buf[w:], acc)
+			w += 5
+			acc, m = 0, 0
 		}
-		pd = pd.passed(1)
-		put(projected[t][d.grid[b]])
-	}
-	for n != 0 {
-		pad()
 	}
 	e.r, e.pd = r, pd
-	return dst
+	return dst[:w]
 }
 
 // Decode decodes datagram src into dst and returns the number of bytes
-// written. dst needs room for len(src)/5*4 - 1 bytes and may be src itself.
+// written. dst needs room for len(src)/5*4 - 1 bytes and may be src itself:
+// output never overtakes input.
 func (d *Datagrams) Decode(dst, src []byte) (int, error) {
 	if len(src) == 0 || len(src)%5 != 0 {
 		return 0, errDatagram
@@ -106,18 +134,33 @@ func (d *Datagrams) Decode(dst, src []byte) (int, error) {
 	if sel < 0 {
 		return 0, errDatagram
 	}
-	tab := &gridOf[d.sel[sel]]
-	j, k := 0, 1 // bytes written; symbol within the group, past the selector
-	for ; len(src) > 0; src = src[5:] {
+	tab, byteOf := &gridOf[d.sel[sel]], &d.byteOf
+	// As in PackedDecoder.Decode, padding decodes to -1: write anyway,
+	// advance only on data. The first group starts past the selector.
+	x := uint64(src[1])>>2 | uint64(src[2])<<6 | uint64(src[3])<<14 | uint64(src[4])<<22
+	j := 0
+	for range 3 {
+		v := byteOf[tab[x&1023]]
+		dst[j] = byte(v)
+		j += 1 + int(v>>15)
+		x >>= 10
+	}
+	for src = src[5:]; len(src) >= 5; src = src[5:] {
 		x := uint64(src[0]) | uint64(src[1])<<8 | uint64(src[2])<<16 |
 			uint64(src[3])<<24 | uint64(src[4])<<32
-		for ; k < 4; k++ {
-			if b := d.byteOf[tab[x>>(10*k)&1023]]; b >= 0 {
-				dst[j] = byte(b)
-				j++
-			}
-		}
-		k = 0
+		o := dst[j : j+4 : j+4]
+		v := byteOf[tab[x&1023]]
+		o[0] = byte(v)
+		n := 1 + int(v>>15)
+		v = byteOf[tab[x>>10&1023]]
+		o[n&3] = byte(v)
+		n += 1 + int(v>>15)
+		v = byteOf[tab[x>>20&1023]]
+		o[n&3] = byte(v)
+		n += 1 + int(v>>15)
+		v = byteOf[tab[x>>30&1023]]
+		o[n&3] = byte(v)
+		j += n + 1 + int(v>>15)
 	}
 	return j, nil
 }
