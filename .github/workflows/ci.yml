@@ -55,6 +55,11 @@ jobs:
             echo
             sed -n 's/^cpu: //p' bench.txt | head -1
             echo
+            echo "proxy: client, server and targets in one process over loopback, padding 0.1."
+            echo "tot, tou, httpht: TCP echoed through the proxy, MB/s each way."
+            echo "uot, uou: the round trip of one 1200-byte datagram, ns/op; latency, not throughput."
+            echo "The runner is a shared VM: compare across commits, not with real links."
+            echo
             echo '| benchmark | ns/op | MB/s | B/op | allocs/op |'
             echo '|---|--:|--:|--:|--:|'
             awk '/^pkg:/ { pkg = $2; sub(/.*\//, "", pkg) }
