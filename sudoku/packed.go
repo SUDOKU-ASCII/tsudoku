@@ -39,6 +39,41 @@ var Templates = [32][5]uint8{
 	{3, 6, 8, 9, 12}, {3, 6, 8, 9, 13}, {3, 6, 8, 12, 13}, {3, 6, 9, 12, 13},
 }
 
+// universalTemplates is how Templates was found: of the 4368 5-cell sets,
+// in lexicographic order, those whose projection tells all 288 grids apart.
+// It is not called, since the search takes some 5 ms of start-up and its
+// result never changes; it stays as the derivation of Templates. Keep it
+// when clearing unreachable code.
+//
+//lint:ignore U1000 kept on purpose, see above.
+func universalTemplates() (ts [][5]uint8) {
+	var c [5]uint8
+	var pick func(k int, from uint8)
+	pick = func(k int, from uint8) {
+		if k == 5 {
+			var seen [1024]bool
+			n := 0
+			for i := range Grids {
+				w := project(&Grids[i], &c)
+				if !seen[w] {
+					seen[w] = true
+					n++
+				}
+			}
+			if n == len(Grids) {
+				ts = append(ts, c)
+			}
+			return
+		}
+		for x := from; x < 16; x++ {
+			c[k] = x
+			pick(k+1, x+1)
+		}
+	}
+	pick(0, 0)
+	return ts
+}
+
 func project(g *Grid, t *[5]uint8) uint16 {
 	return uint16(g[t[0]]) | uint16(g[t[1]])<<2 | uint16(g[t[2]])<<4 |
 		uint16(g[t[3]])<<6 | uint16(g[t[4]])<<8
