@@ -46,7 +46,7 @@ type Session struct {
 	done    chan struct{}
 	accepts chan *Stream
 	retired bool  // a client session that takes no new streams
-	empty   int64 // unix ns since when it has had no streams
+	empty   int64 // nanotime since when it has had no streams
 
 	wmu    sync.Mutex
 	urgent []byte  // control frames and datagrams, sent first
@@ -55,8 +55,8 @@ type Session struct {
 	wake   chan struct{}
 
 	rtt      atomic.Int64 // smoothed round-trip time, ns
-	lastRecv atomic.Int64 // unix ns of the last frame received
-	pinged   atomic.Int64 // unix ns of the last ping, unanswered while after lastRecv
+	lastRecv atomic.Int64 // nanotime of the last frame received
+	pinged   atomic.Int64 // nanotime of the last ping, unanswered while after lastRecv
 	busy     atomic.Bool  // a frame other than ping and pong came since the last check
 	closing  atomic.Int64 // the ping on whose pong a retired session ends
 }
@@ -76,7 +76,7 @@ func newSession(conn io.ReadWriteCloser, client bool) *Session {
 	if !client {
 		s.accepts = make(chan *Stream, acceptBacklog)
 	}
-	s.empty = time.Now().UnixNano()
+	s.empty = nanotime()
 	s.lastRecv.Store(s.empty)
 	go s.readLoop()
 	go s.writeLoop()
@@ -92,7 +92,7 @@ func newSession(conn io.ReadWriteCloser, client bool) *Session {
 // session rather than to a connection that may have died unnoticed, and
 // the session ends once its streams have.
 func (s *Session) Open(kind byte, addr []byte) (*Stream, error) {
-	now := time.Now().UnixNano()
+	now := nanotime()
 	s.mu.Lock()
 	if s.err != nil || s.retire(now) {
 		err, end := s.err, s.err == nil && len(s.streams) == 0
@@ -162,7 +162,7 @@ func (s *Session) remove(id uint32) {
 	s.mu.Lock()
 	delete(s.streams, id)
 	if len(s.streams) == 0 {
-		s.empty = time.Now().UnixNano()
+		s.empty = nanotime()
 	}
 	end := s.retired && len(s.streams) == 0
 	s.mu.Unlock()
@@ -185,7 +185,7 @@ func (s *Session) retire(now int64) bool {
 // the frames its streams sent as they ended, queued before the ping on an
 // ordered connection, have then arrived. Closing at once could lose them.
 func (s *Session) end() {
-	now := time.Now().UnixNano()
+	now := nanotime()
 	if s.closing.CompareAndSwap(0, now) {
 		s.sendPing(now)
 	}
@@ -310,7 +310,7 @@ func (s *Session) readLoop() {
 			s.fail(err)
 			return
 		}
-		s.lastRecv.Store(time.Now().UnixNano())
+		s.lastRecv.Store(nanotime())
 		if err := s.handle(typ, id, p); err != nil {
 			s.fail(err)
 			return
@@ -331,7 +331,7 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 	case framePong:
 		if len(p) == 8 {
 			t := int64(binary.BigEndian.Uint64(p))
-			s.sampleRTT(time.Duration(time.Now().UnixNano() - t))
+			s.sampleRTT(time.Duration(nanotime() - t))
 			if t == s.closing.Load() {
 				return ErrClosed
 			}
@@ -386,12 +386,24 @@ func (s *Session) handle(typ byte, id uint32, p []byte) error {
 	return nil
 }
 
+// sampleRTT takes a round trip into rtt. One shorter than the clock's tick,
+// as on Windows, still counts: an rtt of 0 means none was timed yet.
 func (s *Session) sampleRTT(d time.Duration) {
+	d = max(d, 1)
 	if old := s.rtt.Load(); old != 0 {
 		d = (7*time.Duration(old) + d) / 8
 	}
 	s.rtt.Store(int64(d))
 }
+
+// epoch is an hour before the start, so that no nanotime is 0, which
+// means never.
+var epoch = time.Now().Add(-time.Hour)
+
+// nanotime is the session's clock, in ns. It reads the monotonic clock: a
+// step of the wall clock, by NTP or after sleep, would otherwise skew round
+// trips, or take a live peer for a silent one.
+func nanotime() int64 { return int64(time.Since(epoch)) }
 
 // keepalive checks the session at random intervals, so that nothing on
 // the wire is timed by the session start. It pings only to measure the
@@ -407,7 +419,7 @@ func (s *Session) keepalive() {
 		case <-s.done:
 			return
 		}
-		s.check(time.Now().UnixNano())
+		s.check(nanotime())
 	}
 }
 
@@ -433,7 +445,7 @@ func (s *Session) check(now int64) {
 // probe pings, before a write, if the session has been silent, or never
 // pinged: the first ping times the first round trip.
 func (s *Session) probe() {
-	now := time.Now().UnixNano()
+	now := nanotime()
 	if s.pinged.Load() == 0 || now-s.lastRecv.Load() > int64(probeAfter) {
 		s.ping(now)
 	}
