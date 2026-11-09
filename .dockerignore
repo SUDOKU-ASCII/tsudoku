@@ -1,0 +1,7 @@
+*
+!go.mod
+!go.sum
+!**/*.go
+!docker/
+**/*_test.go
+scratch/

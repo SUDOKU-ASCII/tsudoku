@@ -98,9 +98,13 @@ makes traffic look like puzzles; secrecy is up to TLS to the target. See
 ## Build
 
 ```sh
-go build ./cmd/tsudoku     # Go 1.26 or later
+make                       # or go build ./cmd/tsudoku; Go 1.26 or later
 ./tsudoku keygen
 ```
+
+`make release` builds for Linux, macOS and Windows, amd64 and arm64, into
+`dist/`; `make test` runs the tests. For a server in Docker, see
+[Docker](#docker).
 
 `keygen` prints a key pair and its credential. Run it once for the server
 and once per user:
@@ -330,6 +334,62 @@ string.
 ./tsudoku link -c client.json     # print a client's link
 ./tsudoku -link 'tsudoku://…'     # run the client of a link
 ```
+
+## Docker
+
+The image runs a server. On its first start it writes its configuration
+from the environment, then, on every start, prints a link per user:
+
+```sh
+docker build -t tsudoku .         # or make docker
+docker run -d --name tsudoku --restart unless-stopped --network host \
+  -v tsudoku:/etc/tsudoku \
+  -e TSUDOKU_FALLBACK=www.example.com:443 \
+  -e TSUDOKU_HOST=example.com \
+  -e TSUDOKU_USERS=alice,bob \
+  tsudoku
+docker logs tsudoku
+```
+
+`docker-compose.yml` does the same with `docker compose up -d`.
+
+| variable | default | |
+|---|---|---|
+| `TSUDOKU_FALLBACK` | required | `fallback` |
+| `TSUDOKU_PORT` | `443` | the port, TCP and UDP |
+| `TSUDOKU_USERS` | `default` | the users' aliases, comma-separated |
+| `TSUDOKU_UDP` | `true` | `udp` |
+| `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
+| `TSUDOKU_PADDING` | `0` | `padding-rate` |
+| `TSUDOKU_HOST` | the public IP | the server's name or address in links |
+| `TSUDOKU_HTTPHT_HOST` | | `httpht.host` in links, such as a CDN's URL |
+| `TZ` | UTC | the time zone of the data quotas |
+
+The variables above `TSUDOKU_HOST` are read on the first start only:
+from then on `/etc/tsudoku/server.json` is the configuration, edited as
+any other and read on restart; one put there beforehand is used as is.
+`TSUDOKU_HOST` and `TSUDOKU_HTTPHT_HOST` are read whenever links are
+printed. Without `TSUDOKU_HOST`, the public IPv4 address is asked of
+api.ipify.org, ifconfig.me or icanhazip.com.
+
+```sh
+docker exec tsudoku tsudoku-link            # the links of all users
+docker exec tsudoku tsudoku-link alice      # alice's
+docker exec tsudoku tsudoku-user add carol  # a new user, and its link
+docker exec tsudoku tsudoku-user del carol
+docker exec tsudoku tsudoku-user list
+docker restart tsudoku                      # users added or removed take effect
+```
+
+The server needs only the users' credentials, but links need their
+private keys: the image keeps them in `/etc/tsudoku/clients/ALIAS.json`,
+readable by root only. Deleting a user's file once its link is handed out
+leaves the user as it is, but its link can no longer be printed. A link
+takes its port, `udp` and `padding-rate` from `server.json`, and any other
+client field from the user's file, such as `"mode": "global"`.
+
+With `--network host` the server listens on the host's port. With `-p`,
+publish the same port for TCP and UDP: `-p 443:443/tcp -p 443:443/udp`.
 
 ## Logs
 

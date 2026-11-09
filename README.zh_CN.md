@@ -81,9 +81,12 @@ QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
 ## 构建
 
 ```sh
-go build ./cmd/tsudoku     # 需要 Go 1.26 及以上
+make                       # 或 go build ./cmd/tsudoku；需要 Go 1.26 及以上
 ./tsudoku keygen
 ```
+
+`make release` 为 Linux、macOS、Windows 的 amd64 与 arm64 构建，输出到
+`dist/`；`make test` 运行测试。在 Docker 中运行服务端见 [Docker](#docker)。
 
 `keygen` 打印一对密钥及其凭据。服务端运行一次，每个用户各运行一次：
 
@@ -288,6 +291,60 @@ tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=false#name
 ./tsudoku link -c client.json     # 打印客户端的链接
 ./tsudoku -link 'tsudoku://…'     # 运行链接对应的客户端
 ```
+
+## Docker
+
+镜像运行服务端。首次启动时由环境变量写出配置，此后每次启动都为每个用户打
+印一条链接：
+
+```sh
+docker build -t tsudoku .         # 或 make docker
+docker run -d --name tsudoku --restart unless-stopped --network host \
+  -v tsudoku:/etc/tsudoku \
+  -e TSUDOKU_FALLBACK=www.example.com:443 \
+  -e TSUDOKU_HOST=example.com \
+  -e TSUDOKU_USERS=alice,bob \
+  tsudoku
+docker logs tsudoku
+```
+
+`docker-compose.yml` 用 `docker compose up -d` 做同样的事。
+
+| 变量 | 默认 | |
+|---|---|---|
+| `TSUDOKU_FALLBACK` | 必填 | `fallback` |
+| `TSUDOKU_PORT` | `443` | 端口，TCP 与 UDP |
+| `TSUDOKU_USERS` | `default` | 用户别名，逗号分隔 |
+| `TSUDOKU_UDP` | `true` | `udp` |
+| `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
+| `TSUDOKU_PADDING` | `0` | `padding-rate` |
+| `TSUDOKU_HOST` | 公网 IP | 链接中服务端的域名或地址 |
+| `TSUDOKU_HTTPHT_HOST` | | 链接中的 `httpht.host`，如 CDN 的 URL |
+| `TZ` | UTC | 流量配额所用的时区 |
+
+`TSUDOKU_HOST` 以上的变量只在首次启动时读取：此后配置就是
+`/etc/tsudoku/server.json`，照常编辑，重启后生效；预先放好的则原样使用。
+`TSUDOKU_HOST` 与 `TSUDOKU_HTTPHT_HOST` 在每次打印链接时读取。未设
+`TSUDOKU_HOST` 时，向 api.ipify.org、ifconfig.me 或 icanhazip.com 查询公
+网 IPv4 地址。
+
+```sh
+docker exec tsudoku tsudoku-link            # 所有用户的链接
+docker exec tsudoku tsudoku-link alice      # alice 的
+docker exec tsudoku tsudoku-user add carol  # 新用户及其链接
+docker exec tsudoku tsudoku-user del carol
+docker exec tsudoku tsudoku-user list
+docker restart tsudoku                      # 增删的用户生效
+```
+
+服务端只需要用户的凭据，链接却需要用户的私钥：镜像把它们存在
+`/etc/tsudoku/clients/ALIAS.json`，仅 root 可读。链接发出后删掉该用户的文
+件，用户不受影响，只是不能再打印其链接。链接的端口、`udp` 与
+`padding-rate` 取自 `server.json`，其余客户端字段取自用户的文件，例如
+`"mode": "global"`。
+
+用 `--network host` 时服务端监听宿主机的端口。用 `-p` 时，TCP 与 UDP 映射
+同一端口：`-p 443:443/tcp -p 443:443/udp`。
 
 ## 日志
 

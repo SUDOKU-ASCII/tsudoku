@@ -1,0 +1,16 @@
+# docker compose up -d, then docker compose logs for the links.
+services:
+  tsudoku:
+    build: .
+    image: tsudoku
+    container_name: tsudoku
+    restart: unless-stopped
+    network_mode: host # TCP and UDP on the same port, without NAT
+    volumes:
+      - ./data:/etc/tsudoku
+    environment:
+      TSUDOKU_FALLBACK: www.example.com:443 # required on the first start
+      TSUDOKU_HOST: example.com # in links; absent: the detected public IP
+      TSUDOKU_PORT: 443
+      TSUDOKU_USERS: alice,bob
+      TZ: Asia/Shanghai

@@ -3,3 +3,5 @@ scratch/
 *.test
 *.prof
 *.out
+/dist/
+/data/
