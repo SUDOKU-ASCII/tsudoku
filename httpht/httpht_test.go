@@ -2,10 +2,21 @@ package httpht
 
 import (
 	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/sagernet/quic-go/http3"
 )
 
 // TestPushOrder sends a conn's second push before anything else: it must
@@ -38,5 +49,51 @@ func TestPushOrder(t *testing.T) {
 	c.Close()
 	if post(kindPull, 1, "") != 404 { // a late pull must not revive the conn
 		t.Fatal("pull after close")
+	}
+}
+
+// TestH3 carries a conn over HTTP/3, as to a CDN that speaks it.
+func TestH3(t *testing.T) {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, k.Public(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := x509.ParseCertificate(der)
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ht := NewServer("key", nil)
+	srv := &http3.Server{Handler: ht, TLSConfig: http3.ConfigureTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}}})}
+	go srv.Serve(pc)
+	defer srv.Close()
+
+	at := pc.LocalAddr().String()
+	d := NewH3Dialer("https://localhost/p", "key", func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return net.Dial(network, at)
+	})
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	d.hc.Transport.(*http3.Transport).TLSClientConfig = &tls.Config{RootCAs: roots}
+	c, _ := d.Dial()
+	defer c.Close()
+	want := bytes.Repeat([]byte("h3"), 300<<10)
+	go c.Write(want)
+	s, err := ht.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(s, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("push: %v", err)
+	}
+	go s.Write(want)
+	if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("pull: %v", err)
 	}
 }

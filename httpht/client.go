@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/http3"
 )
 
 const pushers = 4 // pushes in flight per conn
@@ -36,6 +40,36 @@ func NewDialer(url, serverKey string, dial func(ctx context.Context, network, ad
 	if dial != nil {
 		t.DialContext = dial
 	}
+	return newDialer(url, serverKey, t)
+}
+
+// NewH3Dialer is NewDialer over HTTP/3, for an https URL: its connections
+// share one QUIC connection, whose handshake looks like Chrome's. dial, if
+// not nil, is called with network "udp".
+func NewH3Dialer(url, serverKey string, dial func(ctx context.Context, network, addr string) (net.Conn, error)) *Dialer {
+	t := &http3.Transport{QUICConfig: &quic.Config{ChromeParrot: true}}
+	if dial != nil {
+		t.Dial = func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			c, err := dial(ctx, "udp", addr)
+			if err != nil {
+				return nil, err
+			}
+			conn, err := quic.DialEarlyConn(ctx, c, tc, qc)
+			if err != nil {
+				c.Close()
+				return nil, err
+			}
+			go func() { // quic-go leaves closing c to its owner
+				<-conn.Context().Done()
+				c.Close()
+			}()
+			return conn, nil
+		}
+	}
+	return newDialer(url, serverKey, t)
+}
+
+func newDialer(url, serverKey string, t http.RoundTripper) *Dialer {
 	return &Dialer{url: strings.TrimRight(url, "/") + "/", key: deriveKey(serverKey), hc: &http.Client{Transport: t}}
 }
 

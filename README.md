@@ -202,7 +202,7 @@ one, as by a reverse proxy.
 | `server-key` | | server public key; makes the configuration a client's |
 | `private-key` | | user private key |
 | `listen` | `127.0.0.1:1080` | SOCKS5 (TCP and UDP) and HTTP proxy, one port |
-| `udp` | `on` | `on`: UDP over native UDP; `off`: over the TCP session; `force`: TCP too over native UDP, without falling back |
+| `udp` | `on` | `on`: UDP over native UDP; `off`: over the TCP session; `force`: TCP too over native UDP, without falling back; with httpht, HTTP/3 |
 | `httpht.enable` | `false` | connect over httpht |
 | `httpht.host` | `http://server` | httpht URL prefix |
 | `conns` | `2` | sessions in the pool |
@@ -227,8 +227,10 @@ one, as by a reverse proxy.
 the `Host` header, and its path is a prefix of your choice. `server`, if
 given, is the address actually dialed, such as a preferred IP address of
 the CDN; otherwise it is the URL's host. Over httpht, UDP goes over the
-session as well: `udp` is ignored, and `force` is an error. The CDN must
-stream responses rather than buffer them.
+session as well, and `udp` only chooses the HTTP version: `force` takes
+HTTP/3, with a QUIC handshake shaped like Chrome's, and needs an `https`
+URL; otherwise HTTP/1.1 or HTTP/2. The CDN must stream responses rather
+than buffer them.
 
 ### Routing
 

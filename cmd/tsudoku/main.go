@@ -255,11 +255,12 @@ func client(cfg *config) error {
 	if cfg.UDP != "off" && cfg.UDP != "on" && cfg.UDP != "force" {
 		return fmt.Errorf(`udp: %q: "off", "on" or "force"`, cfg.UDP)
 	}
-	if ht.Enable && cfg.UDP == "force" {
-		return errors.New(`udp: "force" sends everything over native UDP; httpht sends everything over HTTP: choose one`)
-	}
 	if ht.Enable && ht.Host == "" {
 		ht.Host = "http://" + cfg.Server
+	}
+	h3 := ht.Enable && cfg.UDP == "force" // httpht over HTTP/3
+	if h3 && !strings.HasPrefix(ht.Host, "https://") {
+		return fmt.Errorf(`udp: "force" with httpht takes HTTP/3, which needs an https host, not %q`, ht.Host)
 	}
 	if ht.Enable && cfg.Server == "" {
 		u, err := url.Parse(ht.Host)
@@ -294,10 +295,14 @@ func client(cfg *config) error {
 	switch {
 	case ht.Enable:
 		// UDP goes over the session too, as UDP over TCP.
-		cl.Dial = httpht.NewDialer(ht.Host, cfg.ServerKey, func(ctx context.Context, network, _ string) (net.Conn, error) {
+		dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return dns.Dial(ctx, network, cfg.Server)
-		}).Dial
-		over = ht.Host
+		}
+		if h3 {
+			cl.Dial, over = httpht.NewH3Dialer(ht.Host, cfg.ServerKey, dial).Dial, ht.Host+" (HTTP/3)"
+		} else {
+			cl.Dial, over = httpht.NewDialer(ht.Host, cfg.ServerKey, dial).Dial, ht.Host
+		}
 	case cfg.UDP == "on":
 		cl.OpenUDP = cl.DialUDP
 	case cfg.UDP == "force":

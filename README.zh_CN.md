@@ -178,7 +178,7 @@ fallback，如同反向代理。
 | `server-key` | | 服务端公钥；有它即为客户端配置 |
 | `private-key` | | 用户私钥 |
 | `listen` | `127.0.0.1:1080` | SOCKS5（TCP 与 UDP）和 HTTP 代理，同一端口 |
-| `udp` | `on` | `on`：UDP 走原生 UDP；`off`：走 TCP 会话；`force`：TCP 也走原生 UDP，不回落 |
+| `udp` | `on` | `on`：UDP 走原生 UDP；`off`：走 TCP 会话；`force`：TCP 也走原生 UDP，不回落；配合 httpht 则走 HTTP/3 |
 | `httpht.enable` | `false` | 经 httpht 连接 |
 | `httpht.host` | `http://server` | httpht 的 URL 前缀 |
 | `conns` | `2` | 连接池中的会话数 |
@@ -201,8 +201,9 @@ fallback，如同反向代理。
 
 `host` 是一个 URL，`https` 即开启 TLS。其 host 是 TLS SNI 和 `Host` 头，
 路径是自选前缀。`server` 若填写，则是实际拨号的地址，例如 CDN 优选 IP；否则用 URL 的 host。
-走 httpht 时 UDP 也经会话承载：`udp` 被忽略，`force` 则报错。CDN 必须流式
-转发响应，不能整体缓冲。
+走 httpht 时 UDP 也经会话承载，`udp` 只决定 HTTP 版本：`force` 走 HTTP/3，
+QUIC 握手形如 Chrome，需 `https` URL；否则走 HTTP/1.1 或 HTTP/2。CDN 必须
+流式转发响应，不能整体缓冲。
 
 ### 分流
 

@@ -654,7 +654,9 @@ duration.
 *Informative.* The reference client is configured with a URL, whose scheme
 chooses TLS (`https`) or not, whose host is the TLS server name and the
 `Host` header, and whose path is the prefix. It may dial another address
-than the URL's host, such as a preferred IP address of the CDN. Over
+than the URL's host, such as a preferred IP address of the CDN. It speaks
+HTTP/1.1 or HTTP/2, or HTTP/3 to an `https` URL, with a QUIC handshake
+shaped like Chrome's; the server only ever sees what the CDN forwards. Over
 httpht, UDP associations travel as tsumux datagram streams.
 
 ## Versioning

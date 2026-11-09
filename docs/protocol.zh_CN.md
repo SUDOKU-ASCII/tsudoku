@@ -577,8 +577,9 @@ httpht 用 HTTP 请求承载会话的 TCP 字节流，使其能穿过 CDN 与 HT
 
 *参考说明。* 参考客户端用一个 URL 配置：其 scheme 选择是否使用 TLS
 （`https`），host 是 TLS 服务器名与 `Host` 头，路径是前缀。它可以拨号到
-URL 的 host 以外的地址，例如 CDN 的优选 IP。经 httpht 时，UDP 关联以 tsumux
-数据报流传输。
+URL 的 host 以外的地址，例如 CDN 的优选 IP。它使用 HTTP/1.1 或 HTTP/2，
+对 `https` URL 也可用 HTTP/3，QUIC 握手形如 Chrome；服务端只看到 CDN 转发
+的请求。经 httpht 时，UDP 关联以 tsumux 数据报流传输。
 
 ## 版本
 
