@@ -164,13 +164,11 @@ func TestPackets(t *testing.T) {
 		msg := make([]byte, n)
 		rand.Read(msg)
 		want[string(msg)] = true
-		cp.Encode(msg, func(bs [][]byte) error {
-			for _, b := range bs {
-				if len(b) > MaxPacket {
-					t.Fatalf("datagram of %d bytes", len(b))
-				}
-				wire = append(wire, append([]byte(nil), b...))
+		cp.Encode(msg, func(b []byte) error {
+			if len(b) > MaxPacket {
+				t.Fatalf("datagram of %d bytes", len(b))
 			}
+			wire = append(wire, append([]byte(nil), b...))
 			return nil
 		})
 	}
