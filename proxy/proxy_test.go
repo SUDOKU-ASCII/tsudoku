@@ -82,7 +82,9 @@ func setup(t *testing.T) env {
 		t.Fatal(err)
 	}
 	sln, cln, nln := listen(t), listen(t), listen(t)
-	spc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(sln.Addr().(*net.TCPAddr).AddrPort()))
+	// On every address, as a server listening on ":port" does: one
+	// dual-stack socket, whose IPv4 peers have mapped addresses.
+	spc, err := net.ListenUDP("udp", &net.UDPAddr{Port: sln.Addr().(*net.TCPAddr).Port})
 	if err != nil {
 		t.Fatal(err)
 	}

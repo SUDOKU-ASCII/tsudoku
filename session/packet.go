@@ -33,7 +33,8 @@ type Packets struct {
 	room  int // plaintext bytes that fit one datagram
 	id    uint16
 	plain []byte
-	out   []byte
+	out   []byte   // the datagrams of a message, end to end
+	dgram [][]byte // and each
 
 	dec     *sudoku.Datagrams
 	pending map[uint16]*partial
@@ -66,15 +67,16 @@ func newPackets(k sudoku.Keys, tx sudoku.Dir, rate float64) *Packets {
 	return p
 }
 
-// Encode passes the datagrams carrying msg to send, or drops msg if it
-// needs more than 15.
-func (p *Packets) Encode(msg []byte, send func([]byte) error) error {
+// Encode passes the datagrams carrying msg to send, all at once so that
+// they may leave in one system call, or drops msg if it needs more than 15.
+func (p *Packets) Encode(msg []byte, send func([][]byte) error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if 1+len(msg) <= p.room {
 		p.plain = append(append(p.plain[:0], 0), msg...)
 		p.out = p.enc.Append(p.out[:0], p.plain)
-		return send(p.out)
+		p.dgram = append(p.dgram[:0], p.out)
+		return send(p.dgram)
 	}
 	piece := p.room - 3
 	n := (len(msg) + piece - 1) / piece
@@ -83,15 +85,19 @@ func (p *Packets) Encode(msg []byte, send func([]byte) error) error {
 	}
 	piece = (len(msg) + n - 1) / n // even out the fragments
 	p.id++
+	var ends [maxFrags + 1]int
+	p.out = p.out[:0]
 	for i := range n {
 		p.plain = append(p.plain[:0], byte(n<<4|i), byte(p.id>>8), byte(p.id))
 		p.plain = append(p.plain, msg[i*piece:min((i+1)*piece, len(msg))]...)
-		p.out = p.enc.Append(p.out[:0], p.plain)
-		if err := send(p.out); err != nil {
-			return err
-		}
+		p.out = p.enc.Append(p.out, p.plain)
+		ends[i+1] = len(p.out)
 	}
-	return nil
+	p.dgram = p.dgram[:0]
+	for i := range n {
+		p.dgram = append(p.dgram, p.out[ends[i]:ends[i+1]:ends[i+1]])
+	}
+	return send(p.dgram)
 }
 
 // Decode decodes datagram pkt in place. It reports a message when pkt

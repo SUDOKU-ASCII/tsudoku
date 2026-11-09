@@ -50,6 +50,7 @@ func sized(c *net.UDPConn) *net.UDPConn {
 type udpServer struct {
 	socket
 	pc    *net.UDPConn
+	b     *batch
 	hs    *session.Server
 	users *users.Users
 	mu    sync.RWMutex
@@ -62,28 +63,27 @@ type udpPeer struct {
 	p            *session.Packets
 	user         *users.User
 	hello, reply []byte
-	send         func([]byte) error
+	send         func([][]byte) error
 	seen         time.Time // of the last packet; owned by ReadFrom
 }
 
 func newUDPServer(pc *net.UDPConn, hs *session.Server, us *users.Users) *udpServer {
-	return &udpServer{socket: pc, pc: sized(pc), hs: hs, users: us, peers: make(map[netip.AddrPort]*udpPeer), swept: time.Now()}
+	return &udpServer{socket: pc, pc: sized(pc), b: newBatch(pc), hs: hs, users: us, peers: make(map[netip.AddrPort]*udpPeer), swept: time.Now()}
 }
 
 func (s *udpServer) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
-		n, from, err := s.pc.ReadFromUDPAddrPort(b)
+		pkt, from, err := s.b.read()
 		if err != nil {
 			return 0, nil, err
 		}
-		pkt := b[:n]
 		s.mu.RLock()
 		u := s.peers[from]
 		s.mu.RUnlock()
 		switch {
 		case u == nil:
 			s.accept(pkt, from)
-		case u.user.Count(n):
+		case u.user.Count(len(pkt)):
 			s.forget(from)
 		case bytes.Equal(pkt, u.hello): // the server hello was lost
 			s.pc.WriteToUDPAddrPort(u.reply, from)
@@ -109,13 +109,17 @@ func (s *udpServer) accept(hello []byte, from netip.AddrPort) {
 	}
 	now := time.Now()
 	u := &udpPeer{addr: net.UDPAddrFromAddrPort(from), p: p, user: user, hello: bytes.Clone(hello), reply: reply, seen: now}
-	u.send = func(b []byte) error {
-		if user.Count(len(b)) {
+	write := s.b.writer(from)
+	u.send = func(bs [][]byte) error {
+		n := 0
+		for _, b := range bs {
+			n += len(b)
+		}
+		if user.Count(n) {
 			s.forget(from)
 			return nil
 		}
-		_, err := s.pc.WriteToUDPAddrPort(b, from)
-		return err
+		return write(bs)
 	}
 	s.mu.Lock()
 	if now.Sub(s.swept) > peerIdle {
@@ -163,6 +167,8 @@ func (s *udpServer) WriteTo(b []byte, to net.Addr) (int, error) {
 type udpLink struct {
 	socket
 	conn   *net.UDPConn
+	b      *batch
+	write  func([][]byte) error
 	server *net.UDPAddr
 	hello  []byte
 	p      *session.Packets
@@ -181,19 +187,19 @@ func dialLink(hs *session.Client, server netip.AddrPort) (*udpLink, error) {
 		conn.Close()
 		return nil, err
 	}
-	return &udpLink{socket: conn, conn: sized(conn), server: ra, hello: hello, p: p, finish: finish}, nil
+	b := newBatch(sized(conn))
+	return &udpLink{socket: conn, conn: conn, b: b, write: b.writer(netip.AddrPort{}), server: ra, hello: hello, p: p, finish: finish}, nil
 }
 
 func (l *udpLink) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
-		n, err := l.conn.Read(b)
+		pkt, _, err := l.b.read()
 		if errors.Is(err, syscall.ECONNREFUSED) {
 			continue // the server is not up (yet)
 		}
 		if err != nil {
 			return 0, nil, err
 		}
-		pkt := b[:n]
 		if !l.ready.Load() {
 			l.ready.Store(l.finish(pkt) == nil)
 			continue
@@ -213,9 +219,4 @@ func (l *udpLink) WriteTo(b []byte, _ net.Addr) (int, error) {
 	}
 	l.p.Encode(b, l.write)
 	return len(b), nil
-}
-
-func (l *udpLink) write(b []byte) error {
-	_, err := l.conn.Write(b)
-	return err
 }
