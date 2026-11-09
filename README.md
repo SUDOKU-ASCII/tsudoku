@@ -10,6 +10,9 @@ connection never answers it: the connection goes to a fallback service of
 your choice. One port serves TCP, native UDP (QUIC inside sudoku
 datagrams) and httpht (sessions over HTTP requests, for CDNs).
 
+The tsu is ツー (tsū), English "two" as Japanese says it: tsudoku is
+sudoku, version two.
+
 The protocol is specified in [docs/protocol.md](docs/protocol.md).
 
 ## Features
@@ -44,22 +47,33 @@ The protocol is specified in [docs/protocol.md](docs/protocol.md).
 
 ## How it works
 
-A 4×4 sudoku has four rows, four columns and four 2×2 boxes, each holding
-1, 2, 3 and 4 once. tsudoku rests on four facts about it, each one a
-computer checks in a moment.
+Let $C = \lbrace 0, \dots, 15 \rbrace$ be the cells, cell $i$ in row $\lfloor i/4 \rfloor$ and column $i \bmod 4$, and $V = \lbrace 0, 1, 2, 3 \rbrace$ the values.
+A grid is a map $g\colon C \to V$ that is a bijection on every row, column and 2×2 box; $\mathcal G$ is the set of grids.
+For $T \subseteq C$, the projection $\pi_T\colon \mathcal G \to V^T$ restricts a grid to $T$.
+Each claim below can be checked by enumerating $\mathcal G$.
 
-**1. There are 288 solved grids.** A byte has 256 values, so every byte
-can have a grid of its own, with 32 grids to spare. Which byte gets which
-grid is a table that each session draws from its keys.
+**Proposition 1.** $\lvert \mathcal G \rvert = 288 = 4! \cdot 12$.
 
-**2. Five hints pin a grid down; four never do.** A puzzle is a grid with
-most cells blank, and the cells left, the hints, are enough when the grid
-is the only solution. Four cells can show at most 4⁴ = 256 combinations,
-fewer than 288 grids, so whichever four cells you pick, some grids look
-alike through them (at best 148 can be told apart). Five can do it: of the
-4368 ways to pick 5 cells of 16, exactly 32, the *templates*, tell all 288
-grids apart. Each is 3 cells of one box and 2 on a diagonal of the
-opposite box, as in the logo:
+The permutations $S_4$ of the values act freely on $\mathcal G$, with 12
+orbits. As $288 > 256$, there are injections
+$\sigma\colon \lbrace 0, \dots, 255 \rbrace \to \mathcal G$, each leaving 32 grids
+spare: $288!/32! \approx 10^{549.4}$ of them. tsudoku's table is one, derived
+from a session key by HMAC-SHA256, so at most $2^{256}$ tables can occur.
+
+**Proposition 2.** Call $T$ universal if $\pi_T$ is injective. A universal
+set has at least 5 cells, and exactly 32 have 5.
+
+- For $\lvert T \rvert = 4$, $\lvert V^T \rvert = 4^4 = 256 < 288$, so by pigeonhole
+  no $\pi_T$ is injective; enumeration shows $\lvert \pi_T(\mathcal G) \rvert \le 148$.
+- For $\lvert T \rvert = 5$, exactly 32 of the $\binom{16}{5} = 4368$ sets are
+  universal: the *templates*. Each is 3 cells of one box and 2 on a
+  diagonal of the opposite box, $4 \cdot \binom{4}{3} \cdot 2 = 32$, as in
+  the logo.
+
+This is not the least number of clues: 4 hints pin down any one grid (4 is
+the minimum for 4×4 sudoku), but where those 4 lie depends on the grid. A
+code needs cells fixed across all grids, so that the receiver knows which
+cell each hint fills, and that takes 5.
 
 ```
      grid               template            on the wire
@@ -71,30 +85,39 @@ opposite box, as in the logo:
   4 3 │ 2 1           · · │ · 1
 ```
 
-**3. A byte costs 10 bits.** A hint is one of four values, 2 bits, so a
-byte becomes five hints, 10 bits: 1.25 times the data, four symbols packed
-in 5 bytes. The receiver looks the symbol up in a table rather than solve
-anything. No literal hints can cost less: the rules of sudoku rule out
-most combinations of values, and what they rule out is redundancy.
+**Proposition 3.** A byte costs 10 bits, the least for hints in fixed cells.
 
-**4. Three values in four are padding.** Of the 1024 values of 10
-bits, a template turns only 288 into grids, and only 256 into bytes. The
-other 768 mean nothing: padding is any of them, put anywhere, and the
-receiver skips it.
+For a template $c_0 < \dots < c_4$, the symbol of $g$ is
+$\sum_j g(c_j)\, 4^j \in \lbrace 0, \dots, 1023 \rbrace$: five hints of 2 bits. The
+rate is $8/10$, four symbols packing into 5 bytes. By proposition 2, a
+code that writes hints in fixed cells needs 5 of them, 10 bits. Decoding
+solves nothing: $\pi_T \circ \sigma$ is injective, and the receiver looks up
+its inverse.
 
-**The handshake is text.** There each hint is a character,
-`0x40 | value<<4 | cell`: a letter or one of ``@[\]^_`{|}~``, padding being
-a space, a digit or other punctuation. A byte is four hints that occur
-together in its grid alone, so a hello reads as a line of jumbled text.
+**Proposition 4.** Under any template, 768 of the 1024 symbols carry no
+byte, and are padding.
 
-**The keys pick the tables:** which grid each byte gets, which template
-each stretch of symbols uses. They change with every session and
-direction.
+$\pi_T(\mathcal G)$ has 288 values, 256 of them in the image of
+$\pi_T \circ \sigma$; the rest are the 736 values no grid projects to and the
+projections of the 32 spare grids. Padding is drawn uniformly from these
+768 and put in at random, at a rate $r$, so that data is about
+$0.8/(1+r)$ of the bits on the wire.
 
-**This is no cipher.** However secret, a table that swaps each byte for a
-grid is a substitution, and enough known plaintext gives it away. tsudoku
-makes traffic look like puzzles; secrecy is up to TLS to the target. See
-the threat model in [docs/protocol.md](docs/protocol.md#threat-model).
+**The tables change with key, direction and time.** Each session has a
+$\sigma$ for each direction. Symbols fall into epochs of 16384, and each
+epoch draws a pair of templates $(t_\uparrow, t_\downarrow)$ from the key
+stream, $t_\uparrow \ne t_\downarrow$: one of $32 \cdot 31 = 992$. In a
+datagram, the first symbol is a selector $s \in \lbrace 0, \dots, 255 \rbrace$ that
+the sender picks at random, and the rest use template $\mathrm{sel}[s]$, so
+that each datagram decodes on its own.
+
+**The handshake is text.** There each hint names its cell: value $v$ in
+cell $c$ is the byte `0x40 | v<<4 | c`, a letter or one of
+``@[\]^_`{|}~``, padding being a space, a digit or other punctuation. As
+the cells may then vary with the grid, four hints suffice, whose values
+occur together in the byte's grid alone. A hello thus reads as a line of
+jumbled text.
+
 
 ## Build
 
