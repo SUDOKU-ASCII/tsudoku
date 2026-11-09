@@ -37,6 +37,7 @@ const (
 	quicIdle   = 30 * time.Second // silence that ends a QUIC connection
 	quicPacket = 1452             // the most quic-go sends: two datagrams either way
 	peerIdle   = 2 * quicIdle     // after which a server forgets an address
+	dgramQueue = 64 << 10         // queued bytes beyond which an association drops
 	keepMin    = 10 * time.Second // keepalives fall at random in [min, 2*min)
 	alpn       = "tsudoku"
 )
@@ -315,7 +316,10 @@ type streamDatagrams struct {
 	r      *bufio.Reader
 	buf    []byte // the message last read
 	wmu    sync.Mutex
-	out    []byte
+	queue  []byte // messages awaiting the writer
+	out    []byte // the writer's, swapped with queue
+	write  bool   // the writer is running
+	werr   error
 	user   *users.User // whose bandwidth the payload counts against, on the server
 	closed func()
 	once   sync.Once
@@ -344,8 +348,11 @@ func (d *streamDatagrams) ReadDatagram() ([]byte, error) {
 	return d.buf[:n], err
 }
 
-// WriteDatagram sends msg, or drops it, as UDP would, if it is larger than
-// mux.MaxDatagram. It blocks while the peer is not reading.
+// WriteDatagram queues msg for the stream, or drops it, as UDP would, if
+// it is larger than mux.MaxDatagram or the stream is congested. A writer
+// goroutine sends what has queued in one stream write: quic-go buffers
+// little more than a packet per stream, so writing message by message
+// would wait on its send loop for each.
 func (d *streamDatagrams) WriteDatagram(msg []byte) error {
 	if len(msg) > mux.MaxDatagram {
 		return nil
@@ -353,9 +360,30 @@ func (d *streamDatagrams) WriteDatagram(msg []byte) error {
 	d.user.Down(len(msg))
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	d.out = append(binary.BigEndian.AppendUint16(d.out[:0], uint16(len(msg))), msg...)
-	_, err := d.st.Write(d.out)
-	return err
+	if d.werr != nil {
+		return d.werr
+	}
+	if len(d.queue) < dgramQueue {
+		d.queue = append(binary.BigEndian.AppendUint16(d.queue, uint16(len(msg))), msg...)
+	}
+	if !d.write {
+		d.write = true
+		go d.writer()
+	}
+	return nil
+}
+
+func (d *streamDatagrams) writer() {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	for len(d.queue) > 0 && d.werr == nil {
+		d.out, d.queue = d.queue, d.out[:0]
+		d.wmu.Unlock()
+		_, err := d.st.Write(d.out)
+		d.wmu.Lock()
+		d.werr = err
+	}
+	d.write = false
 }
 
 // Close aborts both directions: a UDP association owes its peer nothing.
