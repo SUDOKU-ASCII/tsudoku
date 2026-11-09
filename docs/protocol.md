@@ -674,25 +674,6 @@ httpht, UDP associations travel as tsumux datagram streams.
   - the 288-grid tables;
   - the frame layouts.
 
-## Threat model
-
-tsudoku aims to make its traffic indistinguishable from unremarkable
-traffic for an observer who does not hold the keys. It also authenticates
-both ends of the handshake.
-
-- **Handshake.** It is authenticated, replay-protected (time window plus
-  replay cache) and forward secret: session keys depend on ephemeral DH.
-  Probes and replays only ever reach the fallback, never an error.
-- **Data plane.** It is not encrypted and not authenticated. The session
-  keys only select the sudoku tables, which hide structure but are no
-  cipher: an adversary who knows or guesses enough plaintext can recover a
-  direction's mapping, and an active attacker can alter bytes undetected.
-  Applications MUST protect confidentiality and integrity end to end, as
-  TLS to the target does. AEAD on the data plane is left to a later
-  version.
-- **Credentials.** A user's private key is also their identity
-  (`uid = H(u)[:8]`). Anyone holding it can act as the user. Server
-  operators hold only credentials, which cannot impersonate users.
 
 ## Test vectors
 
