@@ -1,6 +1,7 @@
 BIN       := tsudoku
 IMAGE     ?= tsudoku
-PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64 \
+             openbsd/amd64 openbsd/arm64 android/arm64
 BUILD     := CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"
 
 .PHONY: build test release docker clean

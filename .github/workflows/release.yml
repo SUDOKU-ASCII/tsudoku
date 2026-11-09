@@ -1,0 +1,32 @@
+name: release
+
+# On a tag v*: if the tests pass on every platform, build the binaries of
+# make release and publish them, with their SHA-256 sums, as the tag's
+# GitHub release; a pre-release if the tag has a suffix, as v2.0.0-rc01.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make release
+      - run: cd dist && sha256sum tsudoku-* > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --prerelease="$PRERELEASE"
