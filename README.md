@@ -1,6 +1,6 @@
 ![tsudoku: every byte, a puzzle](assets/logo.png)
 
-<p align="center"><a href="README.zh_CN.md">中文</a> · <a href="docs/protocol.md">Protocol</a></p>
+<p align="center"><a href="README.zh_CN.md">中文</a> · <a href="docs/getting-started.md">Getting started</a> · <a href="docs/protocol.md">Protocol</a></p>
 
 tsudoku is a proxy whose traffic is sudoku puzzles: every byte on the wire
 is a hint of a 4×4 sudoku, ASCII during the handshake and packed symbols
@@ -13,7 +13,9 @@ datagrams) and httpht (sessions over HTTP requests, for CDNs).
 The tsu is ツー (tsū), English "two" as Japanese says it: tsudoku is
 sudoku, version two.
 
-The protocol is specified in [docs/protocol.md](docs/protocol.md).
+To install and set up a server and its clients, see
+[docs/getting-started.md](docs/getting-started.md), which also documents
+the APIs. The protocol is specified in [docs/protocol.md](docs/protocol.md).
 
 ## Features
 
@@ -42,6 +44,9 @@ The protocol is specified in [docs/protocol.md](docs/protocol.md).
 - The client routes in `pac`, `global` or `direct` mode, with the China
   lists by default and DNS over HTTPS for direct traffic. Configurations
   can be shared as links.
+- The client serves mihomo's API, so its dashboards (zashboard,
+  metacubexd, Yacd-meta) show and control it; the server serves a
+  read-only API of its users' usage and speed.
 - Pure Go, a single binary. Dependencies: sagernet/quic-go, BBR from
   sing-quic, and x/net.
 
@@ -118,55 +123,13 @@ the cells may then vary with the grid, four hints suffice, whose values
 occur together in the byte's grid alone. A hello thus reads as a line of
 jumbled text.
 
+## Keys
 
-## Install
-
-Each [release](https://github.com/SUDOKU-ASCII/tsudoku/releases) has a
-binary for Linux, macOS, Windows and OpenBSD, amd64 and arm64, and for
-Android, arm64. On a Linux server:
-
-```sh
-curl -LO https://github.com/SUDOKU-ASCII/tsudoku/releases/latest/download/tsudoku-linux-amd64
-install -m 755 tsudoku-linux-amd64 /usr/local/bin/tsudoku
-```
-
-To build instead, with Go 1.26 or later:
-
-```sh
-make                       # ./tsudoku; or go build ./cmd/tsudoku
-make release               # every platform, into dist/
-make test
-```
-
-For a server in Docker, see [Docker](#docker). Then:
-
-1. Make the keys of the server and of each user (Keys, below).
-2. Write the server's `server.json` (Server), and open its port, TCP and
-   UDP, in the firewall.
-3. Write each user's `client.json` (Client), or hand out its link (Links).
-4. Run `tsudoku -c server.json` on the server and `tsudoku -c
-   client.json` on each client, and point the applications at the
-   client's `listen`, a SOCKS5 and HTTP proxy.
-
-### Keys
-
-`tsudoku keygen` prints a new key pair and the credential of its private
-key. Run it once for the server and once for each user:
-
-```
-private-key: …
-public-key:  …
-credential:  …
-```
-
-| printed | of the server's keygen | of a user's keygen |
-|---|---|---|
-| `private-key` | `private-key` in `server.json` | `private-key` in that user's client |
-| `public-key` | `server-key` in every client | not used |
-| `credential` | not used | `key` of that user in the server's `users` |
-
-The two ends authenticate each other with public keys only, so no secret
-is shared:
+`tsudoku keygen` makes a key pair and the credential of its private key:
+the server's private key goes in `server.json` and its public key in
+every client; each user's private key goes in that user's client, and
+its credential in the server's `users`. The two ends authenticate each
+other with public keys only, so no secret is shared:
 
 - A client knows the server's public key. Only the holder of the server's
   private key can read its hello and answer it, so a client never talks
@@ -180,48 +143,26 @@ is shared:
 - A user's private key stays with that user. If it leaks, block the user
   or replace its credential; no other user is affected.
 
-### Several users
+## Configuration
 
-Each user has a key pair of their own, so each can be limited, counted
-and revoked on its own. For each user:
+`tsudoku -c FILE` runs a server or a client, by the file: one with
+`server-key` is a client's. Every field is listed below, and shown in
+the complete examples at the end of this section;
+[getting started](docs/getting-started.md) builds smaller ones step by
+step.
 
-1. Run `tsudoku keygen`. Better, the user runs it and sends only the
-   credential, so the private key never leaves their machine.
-2. Add the credential to the server's `users`, with an alias for the logs:
-   `{"alias": "carol", "key": "CREDENTIAL"}`.
-3. Give the user the server's address and public key, as a client
-   configuration or its link (`tsudoku link -c carol.json`), which
-   contains the private key, so send it privately.
-4. Restart the server; users are read on start.
-
-To revoke a user, set `"blocked": true` or delete the entry; to replace a
-key, replace the credential. The Docker image does all this with
-`tsudoku-user`.
-
-## Server
-
-```json
-{
-  "listen": ":443",
-  "private-key": "SERVER-PRIVATE-KEY",
-  "users": [
-    {"alias": "alice", "key": "USER-CREDENTIAL", "bandwidth": [100, 20], "data": 500},
-    {"alias": "bob", "key": "USER-CREDENTIAL", "blocked": true}
-  ],
-  "fallback": "www.example.com:443",
-  "httpht": {"enable": true}
-}
-```
+### Server
 
 | field | default | |
 |---|---|---|
 | `listen` | | TCP and UDP address |
 | `private-key` | | server private key |
 | `users` | | users, see Users |
-| `fallback` | required | where connections that fail the handshake go |
+| `fallback` | required | where connections that fail the handshake go; see Fallback |
 | `udp` | `on` | `on`: serve native UDP on the same port; `off`: TCP only |
 | `httpht.enable` | `false` | serve httpht on the same port |
 | `reverse` | | TCP address of the reverse port, such as `:8080`; see Reverse proxy |
+| `api` | | the users API; see API |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
 
@@ -243,83 +184,9 @@ data is used up the user's sessions end. Data quotas are by calendar
 month, in the server's local time. The usage is kept next to the
 configuration, `server.json` in `server.usage.json`, by user key, so a new
 alias keeps it and a new key starts afresh; it is saved every minute and
-on exit.
+on exit. Users are read on start.
 
-### Fallback
-
-Every connection that fails the handshake (a scanner, a replay, a
-browser) is relayed raw to the fallback, together with the bytes it has
-sent. A probe therefore only ever sees the fallback: its certificate, its
-pages, its banner, its timing. There is no silent mode: a server that went
-quiet, or answered in its own way, would look the same as every other
-tsudoku server.
-
-The fallback is `host:port` or an `http://` or `https://` URL (the same as
-`host:80` or `host:443`):
-
-| `fallback` | the port looks like |
-|---|---|
-| `www.example.com:443` or `https://www.example.com` | that website, TLS and all |
-| `127.0.0.1:8080` | a local web server |
-| `127.0.0.1:22` | port forwarding: SSH |
-| `203.0.113.7:443` | a chain: the next proxy, which answers probes itself; see Chaining servers |
-
-A probe that sends nothing, waiting for the server to speak first, is
-handed over after 1 s, so it hears the fallback's greeting. With httpht
-on, HTTP requests that are not httpht's are passed to the fallback one by
-one, as by a reverse proxy.
-
-### Chaining servers
-
-A server whose fallback is another tsudoku server relays that server's
-clients to it, since their handshakes are ones it cannot verify. It needs
-none of their keys and reads none of their traffic:
-
-```
-client ──► A ──fallback──► B ──► internet
-```
-
-Server A, with users of its own:
-
-```json
-{
-  "listen": ":443",
-  "private-key": "A-PRIVATE-KEY",
-  "users": [{"alias": "alice", "key": "CREDENTIAL-AT-A"}],
-  "fallback": "b.example.com:443"
-}
-```
-
-A client of B dials A, with B's public key:
-
-```json
-{
-  "server": "a.example.com:443",
-  "server-key": "B-PUBLIC-KEY",
-  "private-key": "PRIVATE-KEY-AT-B",
-  "udp": "off"
-}
-```
-
-- Its traffic leaves from B, and counts toward its quotas at B only.
-  Users of A, on the same port, leave from A.
-- Native UDP does not pass a fallback: with `udp` `on` the client's UDP
-  fails, with `force` everything does. With `off`, UDP goes over the TCP
-  session.
-- httpht passes if both A and B have it on: A hands the requests that are
-  not its own to B.
-- A probe of A ends at B's fallback.
-
-## Client
-
-```json
-{
-  "listen": "127.0.0.1:1080",
-  "server": "example.com:443",
-  "server-key": "SERVER-PUBLIC-KEY",
-  "private-key": "USER-PRIVATE-KEY"
-}
-```
+### Client
 
 | field | default | |
 |---|---|---|
@@ -329,41 +196,141 @@ A client of B dials A, with B's public key:
 | `listen` | `127.0.0.1:1080`; none with `expose` | SOCKS5 (TCP and UDP) and HTTP proxy, one port |
 | `udp` | `on` | `on`: UDP over native UDP; `off`: over the TCP session; `force`: TCP too over native UDP, without falling back; with httpht, HTTP/3 |
 | `httpht.enable` | `false` | connect over httpht |
-| `httpht.host` | `http://server` | httpht URL prefix |
+| `httpht.host` | `http://server` | httpht URL prefix; see httpht |
 | `conns` | `2` | sessions in the pool |
-| `mode` | `pac` | `pac`, `global` or `direct` |
+| `mode` | `pac` | `pac`, `global` or `direct`; see Routing |
 | `rules` | China lists | see Routing |
 | `dns` | see DNS | DNS over HTTPS servers |
 | `expose` | | services to expose, `{"name": "host:port"}`; see Reverse proxy |
+| `api` | | the dashboard API; see API |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
 
-### httpht and CDNs
+### API
+
+| field | default | |
+|---|---|---|
+| `api.listen` | none | TCP address of the API, such as `127.0.0.1:9090` |
+| `api.secret` | required with `listen` | the bearer token every request carries |
+| `api.ui` | none | client only: a dashboard's directory, served at `/ui/` |
+
+`api` is not part of a link.
+
+### Complete examples
+
+A server, with every field: alice is limited to 100 Mbit/s down and
+20 up and 500 GB a month, and may expose `/music` and `ssh` on the
+reverse port; bob is blocked.
 
 ```json
 {
-  "httpht": {"enable": true, "host": "https://cdn.example.com:443/any/prefix"},
-  "server": "104.16.1.1:443",
-  "server-key": "…",
-  "private-key": "…"
+  "listen": ":443",
+  "private-key": "8yLu0YuJB0_Hsq5165zKYIatHQ9rdwf4Rjs3Wrs47Nw",
+  "users": [
+    {
+      "alias": "alice",
+      "key": "MpxcY7XpTUocvZwhgDYcZsUmqxhZ61YxR_ACfXGmskQqmlI8DEYlZw",
+      "bandwidth": [100, 20],
+      "data": 500,
+      "expose": ["/music", "ssh"]
+    },
+    {
+      "alias": "bob",
+      "key": "JtgOQHKsEUFyCO6hb9D9JhKmSnzEsa_GY-FQOeQ9MIQ7Sys6wNZIWw",
+      "blocked": true
+    }
+  ],
+  "fallback": "127.0.0.1:80",
+  "udp": "on",
+  "httpht": {"enable": true},
+  "reverse": ":8080",
+  "api": {"listen": "127.0.0.1:9091", "secret": "a-long-random-string"},
+  "padding-rate": 0.1,
+  "log": "info"
 }
 ```
 
-`host` is a URL; `https` turns TLS on. Its host is the TLS server name and
-the `Host` header, and its path is a prefix of your choice. `server`, if
-given, is the address actually dialed, such as a preferred IP address of
-the CDN; otherwise it is the URL's host. Over httpht, UDP goes over the
-session as well, and `udp` only chooses the HTTP version: `force` takes
-HTTP/3, with a QUIC handshake shaped like Chrome's, and needs an `https`
-URL; otherwise HTTP/1.1 or HTTP/2. The CDN must stream responses rather
-than buffer them.
+alice's client, with every field. It is a proxy on `listen` and exposes
+two services of its network; `httpht.host` is used only with
+`httpht.enable`. Fields at their default can be left out.
 
-### Routing
+```json
+{
+  "server": "203.0.113.7:443",
+  "server-key": "6HUq25Bx-Rm0n-ZkunAYYRm7zsz8N1sXmqxxcMwCexI",
+  "private-key": "5sGfww_peZlbRXrdQEgz4fOdA1yM6aS65Jcm9mGjA0o",
+  "listen": "127.0.0.1:1080",
+  "udp": "on",
+  "httpht": {"enable": false, "host": "http://203.0.113.7:443"},
+  "conns": 2,
+  "mode": "pac",
+  "rules": [
+    "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
+    "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt",
+    "_DOMAIN-SUFFIX,github.com",
+    "!DOMAIN-KEYWORD,telemetry"
+  ],
+  "dns": ["https://223.5.5.5/dns-query", "https://1.1.1.1/dns-query"],
+  "expose": {"/music": "192.168.1.10:4533", "ssh": "192.168.1.1:22"},
+  "api": {"listen": "127.0.0.1:9090", "secret": "a-long-random-string", "ui": "/usr/local/share/zashboard"},
+  "padding-rate": 0.1,
+  "log": "info"
+}
+```
+
+The keys are examples: make your own with `tsudoku keygen`, and a long
+random `api.secret`.
+
+## Fallback
+
+Every connection that fails the handshake (a scanner, a replay, a
+browser) is relayed raw to the fallback, together with the bytes it has
+sent. A probe therefore only ever sees the fallback: its certificate, its
+pages, its banner, its timing. There is no silent mode: a server that went
+quiet, or answered in its own way, would look the same as every other
+tsudoku server.
+
+The fallback is `host:port` or an `http://` or `https://` URL (the same as
+`host:80` or `host:443`). A probe that sends nothing, waiting for the
+server to speak first, is handed over after 1 s, so it hears the
+fallback's greeting. With httpht on, HTTP requests that are not httpht's
+are passed to the fallback one by one, as by a reverse proxy.
+
+A server whose fallback is another tsudoku server relays that server's
+clients to it, since their handshakes are ones it cannot verify. It needs
+none of their keys and reads none of their traffic:
+
+```
+client ──► A ──fallback──► B ──► internet
+```
+
+- The client's traffic leaves from B, and counts toward its quotas at B
+  only. Users of A, on the same port, leave from A.
+- Native UDP does not pass a fallback: with `udp` `on` the client's UDP
+  fails, with `force` everything does. With `off`, UDP goes over the TCP
+  session.
+- httpht passes if both A and B have it on: A hands the requests that are
+  not its own to B.
+- A probe of A ends at B's fallback.
+
+## httpht
+
+`httpht.host` is a URL; `https` turns TLS on. Its host is the TLS server
+name and the `Host` header, and its path is a prefix of your choice.
+`server`, if given, is the address actually dialed, such as a preferred
+IP address of a CDN; otherwise it is the URL's host. Over httpht, UDP
+goes over the session as well, and `udp` only chooses the HTTP version:
+`force` takes HTTP/3, with a QUIC handshake shaped like Chrome's, and
+needs an `https` URL; otherwise HTTP/1.1 or HTTP/2. A CDN in between must
+stream responses rather than buffer them.
+
+## Routing
 
 `mode` picks where targets go:
 
 - `pac`: by `rules`; what no rule matches goes through the server.
-- `global`: everything through the server.
+- `global`: everything through the server, or where the API's `GLOBAL`
+  selector points.
 - `direct`: everything direct.
 
 Whatever the mode, ads and trackers are rejected
@@ -372,7 +339,8 @@ local targets are reached directly: loopback, private (such as
 `192.168.0.0/16`), link-local and shared (`100.64.0.0/10`, as Tailscale
 uses) addresses, and names of no dot or under `.local`, `.localhost`,
 `.lan`, `.internal` or `.home.arpa`. In `global` and `direct` mode, only
-`!` rules are kept.
+`!` rules are kept. The API can switch the mode while the client runs;
+lists that only `pac` uses are downloaded once it is first chosen.
 
 Each entry of `rules` is a rule list URL or a single rule, with a prefix
 for what it does:
@@ -425,7 +393,7 @@ mainland China (testingcf, gcore, jsdmirror, …), raced, and from
 `tsudoku/rules` under the user cache directory, keeps up to 32 MiB, the
 least recently used lists going first.
 
-### DNS
+## DNS
 
 A target the server reaches is sent by name, unresolved, so the server's
 resolver answers it, out of reach of local DNS tampering. Only targets
@@ -461,47 +429,10 @@ carries each of their connections to the home client over that session.
 browser, ssh, Minecraft ──► 203.0.113.7:8080 ══ tsudoku ══ home client ──► 192.168.1.1:80
 ```
 
-The server, at 203.0.113.7, opens a reverse port and allows the user
-names:
-
-```json
-{
-  "listen": ":443",
-  "reverse": ":8080",
-  "private-key": "SERVER-PRIVATE-KEY",
-  "users": [
-    {"alias": "home", "key": "USER-CREDENTIAL",
-     "expose": ["/music", "/", "ssh", "minecraft"]}
-  ],
-  "fallback": "www.example.com:443"
-}
-```
-
-The home client maps those names to services:
-
-```json
-{
-  "server": "203.0.113.7:443",
-  "server-key": "SERVER-PUBLIC-KEY",
-  "private-key": "USER-PRIVATE-KEY",
-  "expose": {
-    "/music": "127.0.0.1:4533",
-    "/": "192.168.1.1:80",
-    "ssh": "192.168.1.10:22",
-    "minecraft": "192.168.1.20:25565"
-  }
-}
-```
-
-| visitor | reaches |
-|---|---|
-| `http://203.0.113.7:8080/music/` | Navidrome, with `ND_BASEURL=/music` |
-| `http://203.0.113.7:8080/` | OpenWrt's LuCI |
-| `ssh -p 8080 user@203.0.113.7` | the SSH server |
-| Minecraft, server `203.0.113.7:8080` | the Minecraft server |
-
-The server tells the protocols apart by their first bytes. A name is one
-of:
+The server's `reverse` opens the port, and each user's `expose` lists
+the names it may take; the home client's `expose` maps names to
+services. The server tells the protocols apart by their first bytes. A
+name is one of:
 
 | name | takes |
 |---|---|
@@ -544,77 +475,38 @@ another protocol is closed.
 A client configuration is also a link:
 
 ```
-tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=off#name
+tsudoku://SERVER-KEY:PRIVATE-KEY@203.0.113.7:443?mode=global&udp=off#name
 ```
 
 The server key and private key are the user and password, the server is
 the host, and every other field that differs from its default is a query
 parameter of the same name, its value JSON or, for strings, the bare
-string.
+string. `tsudoku link -c client.json` prints a configuration's link, and
+`tsudoku -link 'tsudoku://…'` runs it.
 
-```sh
-./tsudoku -c server.json          # run a server, or a client
-./tsudoku link -c client.json     # print a client's link
-./tsudoku -link 'tsudoku://…'     # run the client of a link
-```
+## APIs
 
-## Docker
+With `api.listen`, a client serves the HTTP API of mihomo (Clash.Meta),
+as far as tsudoku has its concepts, and a server a read-only API of its
+users. Both are documented in
+[getting started](docs/getting-started.md#api-reference).
 
-The image runs a server. On its first start it writes its configuration
-from the environment, then, on every start, prints a link per user:
-
-```sh
-docker build -t tsudoku .         # or make docker
-docker run -d --name tsudoku --restart unless-stopped --network host \
-  -v tsudoku:/etc/tsudoku \
-  -e TSUDOKU_FALLBACK=www.example.com:443 \
-  -e TSUDOKU_HOST=example.com \
-  -e TSUDOKU_USERS=alice,bob \
-  tsudoku
-docker logs tsudoku
-```
-
-`docker-compose.yml` does the same with `docker compose up -d`.
-
-| variable | default | |
-|---|---|---|
-| `TSUDOKU_FALLBACK` | required | `fallback` |
-| `TSUDOKU_PORT` | `443` | the port, TCP and UDP |
-| `TSUDOKU_USERS` | `default` | the users' aliases, comma-separated |
-| `TSUDOKU_UDP` | `on` | `udp`: `on` or `off` |
-| `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
-| `TSUDOKU_PADDING` | `0` | `padding-rate` |
-| `TSUDOKU_REVERSE` | | `reverse`: a TCP port for the reverse proxy |
-| `TSUDOKU_HOST` | the public IP | the server's name or address in links |
-| `TSUDOKU_HTTPHT_HOST` | | `httpht.host` in links, such as a CDN's URL |
-| `TZ` | UTC | the time zone of the data quotas |
-
-The variables above `TSUDOKU_HOST` are read on the first start only:
-from then on `/etc/tsudoku/server.json` is the configuration, edited as
-any other and read on restart; one put there beforehand is used as is.
-`TSUDOKU_HOST` and `TSUDOKU_HTTPHT_HOST` are read whenever links are
-printed. Without `TSUDOKU_HOST`, the public IPv4 address is asked of
-api.ipify.org, ifconfig.me or icanhazip.com.
-
-```sh
-docker exec tsudoku tsudoku-link            # the links of all users
-docker exec tsudoku tsudoku-link alice      # alice's
-docker exec tsudoku tsudoku-user add carol  # a new user, and its link
-docker exec tsudoku tsudoku-user del carol
-docker exec tsudoku tsudoku-user list
-docker restart tsudoku                      # users added or removed take effect
-```
-
-The server needs only the users' credentials, but links need their
-private keys: the image keeps them in `/etc/tsudoku/clients/ALIAS.json`,
-readable by root only. Deleting a user's file once its link is handed out
-leaves the user as it is, but its link can no longer be printed. A link
-takes its port, `udp` and `padding-rate` from `server.json`, and any other
-client field from the user's file, such as `"mode": "global"` or
-`"udp": "force"`.
-
-With `--network host` the server listens on the host's port. With `-p`,
-publish the same port for TCP and UDP: `-p 443:443/tcp -p 443:443/udp`.
+- The client's API lists and closes connections, streams traffic, memory
+  and the log, lists the rules and lists, downloads a list again, tests
+  delays, flushes the DNS cache, and switches the mode, the log level and
+  where global mode goes. The server, `DIRECT` and `REJECT` are its
+  proxies, and `GLOBAL` the selector of global mode; mihomo's `rule` mode
+  is `pac`. What it changes is not saved.
+- The server's API reports, for each user, the configured limits, the
+  month's usage, the bytes and speed each way, the open sessions and the
+  names exposed now, and streams the total traffic.
+- Every request carries the secret as a bearer token, a WebSocket
+  optionally as `?token=`. The secret is required, as the client's API
+  shows every target the client reaches; any origin may call the API with
+  it.
+- Byte counts of the client are what applications send and receive; of
+  the server, bytes on the wire, as the quotas count them. The client
+  tracks connections only while `api` is on.
 
 ## License
 

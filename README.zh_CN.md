@@ -1,6 +1,6 @@
 ![tsudoku：每个字节，都是一道数独](assets/logo.zh_CN.png)
 
-<p align="center"><a href="README.md">English</a> · <a href="docs/protocol.zh_CN.md">协议规范</a></p>
+<p align="center"><a href="README.md">English</a> · <a href="docs/getting-started.zh_CN.md">入门</a> · <a href="docs/protocol.zh_CN.md">协议规范</a></p>
 
 tsudoku 是一个流量即数独谜题的代理：线上每个字节都是 4×4 数独的提示，
 握手阶段是 ASCII，之后是紧凑符号，并在随机位置插入填充。握手经过认证、
@@ -11,7 +11,8 @@ QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
 名字里的 tsu 取自ツー（tsū），即日语对英语 two 的读法：tsudoku 是 sudoku 的
 第二版。
 
-协议规范见 [docs/protocol.zh_CN.md](docs/protocol.zh_CN.md)（[英文原版](docs/protocol.md)）。
+安装与搭建服务端、客户端见 [docs/getting-started.zh_CN.md](docs/getting-started.zh_CN.md)，
+其中也有 API 的说明。协议规范见 [docs/protocol.zh_CN.md](docs/protocol.zh_CN.md)（[英文原版](docs/protocol.md)）。
 
 ## 特点
 
@@ -31,6 +32,8 @@ QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
   不能用于冒充用户。
 - 客户端支持 `pac`、`global`、`direct` 三种分流模式，默认使用中国大陆
   列表，直连流量经 DNS over HTTPS 解析。配置可以链接形式分享。
+- 客户端提供 mihomo 的 API，其面板（zashboard、metacubexd、Yacd-meta）可
+  查看并控制它；服务端提供用户用量与速度的只读 API。
 - 纯 Go 实现，单一可执行文件。依赖：sagernet/quic-go、sing-quic 的 BBR
   与 x/net。
 
@@ -94,54 +97,11 @@ $t_\uparrow \ne t_\downarrow$，共 $32 \cdot 31 = 992$ 种。数据报中，首
 其他标点。由于格的位置可以随盘面而变，4 个提示就够了：它们的值只在该字节
 的盘面中同时出现。因此 hello 读起来像一行杂乱的文字。
 
+## 密钥
 
-## 安装
-
-每个 [release](https://github.com/SUDOKU-ASCII/tsudoku/releases) 都附有
-Linux、macOS、Windows、OpenBSD 的 amd64 与 arm64 可执行文件，以及 Android 的
-arm64 可执行文件。在 Linux 服务器上：
-
-```sh
-curl -LO https://github.com/SUDOKU-ASCII/tsudoku/releases/latest/download/tsudoku-linux-amd64
-install -m 755 tsudoku-linux-amd64 /usr/local/bin/tsudoku
-```
-
-也可以自行构建，需要 Go 1.26 及以上：
-
-```sh
-make                       # 得到 ./tsudoku；或 go build ./cmd/tsudoku
-make release               # 所有平台，输出到 dist/
-make test
-```
-
-在 Docker 中运行服务端见 [Docker](#docker)。之后：
-
-1. 生成服务端与每个用户的密钥（见下文密钥）。
-2. 写好服务端的 `server.json`（见服务端），并在防火墙放行其端口的 TCP 与
-   UDP。
-3. 为每个用户写好 `client.json`（见客户端），或发给他们链接（见链接）。
-4. 在服务端运行 `tsudoku -c server.json`，在各客户端运行 `tsudoku -c
-   client.json`，再把应用的代理设为客户端的 `listen`，即 SOCKS5 与 HTTP
-   代理。
-
-### 密钥
-
-`tsudoku keygen` 打印一对新密钥，以及其私钥对应的凭据。服务端运行一次，
-每个用户各运行一次：
-
-```
-private-key: …
-public-key:  …
-credential:  …
-```
-
-| 输出 | 服务端那次 keygen | 某个用户那次 keygen |
-|---|---|---|
-| `private-key` | 填入 `server.json` 的 `private-key` | 填入该用户客户端的 `private-key` |
-| `public-key` | 填入每个客户端的 `server-key` | 不用 |
-| `credential` | 不用 | 填入服务端 `users` 中该用户的 `key` |
-
-两端只凭公钥互相认证，不共享任何秘密：
+`tsudoku keygen` 生成一对密钥及其私钥对应的凭据：服务端的私钥填入
+`server.json`，公钥填入每个客户端；每个用户的私钥填入该用户的客户端，凭据
+填入服务端的 `users`。两端只凭公钥互相认证，不共享任何秘密：
 
 - 客户端知道服务端的公钥。只有持有服务端私钥者才能读懂 hello 并作答，所以
   客户端不会和冒充者通信。服务端私钥只留在 `server.json` 里；一旦泄露，生成
@@ -152,45 +112,24 @@ credential:  …
 - 用户私钥只留在该用户手里。一旦泄露，封禁该用户或换掉其凭据即可，其他用户
   不受影响。
 
-### 多用户
+## 配置
 
-每个用户各有一对密钥，因此可以分别限速、计量和吊销。对每个用户：
+`tsudoku -c 文件` 按文件运行服务端或客户端：含 `server-key` 的是客户端配置。
+下面列出全部字段，本节末尾是包含全部字段的完整示例；
+[入门](docs/getting-started.zh_CN.md)一步步搭建较小的配置。
 
-1. 运行 `tsudoku keygen`。更好的做法是由用户自己运行，只把凭据发来，私钥
-   就不会离开用户的机器。
-2. 把凭据加入服务端的 `users`，并起一个用于日志的别名：
-   `{"alias": "carol", "key": "凭据"}`。
-3. 把服务端地址与公钥发给用户，可以是客户端配置或其链接
-   （`tsudoku link -c carol.json`）；其中含有私钥，须私下发送。
-4. 重启服务端；用户在启动时读取。
-
-吊销用户就设 `"blocked": true` 或删除该项；换密钥就替换凭据。Docker 镜像
-用 `tsudoku-user` 完成这些步骤。
-
-## 服务端
-
-```json
-{
-  "listen": ":443",
-  "private-key": "服务端私钥",
-  "users": [
-    {"alias": "alice", "key": "用户凭据", "bandwidth": [100, 20], "data": 500},
-    {"alias": "bob", "key": "用户凭据", "blocked": true}
-  ],
-  "fallback": "www.example.com:443",
-  "httpht": {"enable": true}
-}
-```
+### 服务端
 
 | 字段 | 默认 | |
 |---|---|---|
 | `listen` | | TCP 与 UDP 地址 |
 | `private-key` | | 服务端私钥 |
 | `users` | | 用户，见用户 |
-| `fallback` | 必填 | 握手失败的连接交给谁 |
+| `fallback` | 必填 | 握手失败的连接交给谁；见 Fallback |
 | `udp` | `on` | `on`：在同一端口提供原生 UDP；`off`：只有 TCP |
 | `httpht.enable` | `false` | 在同一端口提供 httpht |
 | `reverse` | | 反代端口的 TCP 地址，如 `:8080`；见反向代理 |
+| `api` | | 用户 API；见 API |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
 | `log` | `info` | `error`、`warn`、`info` 或 `debug` |
 
@@ -209,78 +148,10 @@ credential:  …
 流量用尽的用户，其握手与未知用户一样交给 fallback；流量用尽时，该用户
 现有的会话随即结束。流量按自然月计，以服务端本地时间为准。用量保存在
 配置文件旁，`server.json` 对应 `server.usage.json`，按用户 key 记录，
-因此改 alias 保留用量，换 key 则重新计；每分钟及退出时保存。
+因此改 alias 保留用量，换 key 则重新计；每分钟及退出时保存。用户在启动时
+读取。
 
-### Fallback
-
-所有握手失败的连接（扫描器、重放、浏览器）连同已发送的字节，原样转发给
-fallback。因此探测者只能看到 fallback：它的证书、页面、banner、时延。
-没有静默模式：一个沉默或以自己方式回应的服务端，会和所有其他 tsudoku
-服务端长得一样。
-
-fallback 可以是 `host:port`，或 `http://`、`https://` URL（等同
-`host:80`、`host:443`）：
-
-| `fallback` | 端口看起来像 |
-|---|---|
-| `www.example.com:443` 或 `https://www.example.com` | 该网站，包括 TLS |
-| `127.0.0.1:8080` | 本机 Web 服务 |
-| `127.0.0.1:22` | 端口转发：SSH |
-| `203.0.113.7:443` | 链式：下一跳代理，由它自己回应探测；见链式代理 |
-
-不发任何字节、等服务端先开口的探测，1 s 后即交给 fallback，于是听到的是
-fallback 的问候。开启 httpht 时，不属于 httpht 的 HTTP 请求逐个交给
-fallback，如同反向代理。
-
-### 链式代理
-
-服务端的 fallback 若是另一个 tsudoku 服务端，它就把那个服务端的客户端转发
-过去，因为这些握手它无法验证。它不需要那些客户端的任何密钥，也读不到它们
-的流量：
-
-```
-客户端 ──► A ──fallback──► B ──► 互联网
-```
-
-服务端 A，有它自己的用户：
-
-```json
-{
-  "listen": ":443",
-  "private-key": "A 的私钥",
-  "users": [{"alias": "alice", "key": "A 上的用户凭据"}],
-  "fallback": "b.example.com:443"
-}
-```
-
-B 的客户端连接 A，用 B 的公钥：
-
-```json
-{
-  "server": "a.example.com:443",
-  "server-key": "B 的公钥",
-  "private-key": "B 上的用户私钥",
-  "udp": "off"
-}
-```
-
-- 它的流量从 B 出去，只计入它在 B 上的配额。同一端口上 A 自己的用户从 A
-  出去。
-- 原生 UDP 过不了 fallback：`udp` 为 `on` 时客户端的 UDP 不通，为 `force`
-  时全部不通。为 `off` 时 UDP 经 TCP 会话承载。
-- A 与 B 都开启 httpht 时，httpht 也能通过：A 把不属于自己的请求交给 B。
-- 对 A 的探测，最终看到的是 B 的 fallback。
-
-## 客户端
-
-```json
-{
-  "listen": "127.0.0.1:1080",
-  "server": "example.com:443",
-  "server-key": "服务端公钥",
-  "private-key": "用户私钥"
-}
-```
+### 客户端
 
 | 字段 | 默认 | |
 |---|---|---|
@@ -290,44 +161,138 @@ B 的客户端连接 A，用 B 的公钥：
 | `listen` | `127.0.0.1:1080`；有 `expose` 时为无 | SOCKS5（TCP 与 UDP）和 HTTP 代理，同一端口 |
 | `udp` | `on` | `on`：UDP 走原生 UDP；`off`：走 TCP 会话；`force`：TCP 也走原生 UDP，不回落；配合 httpht 则走 HTTP/3 |
 | `httpht.enable` | `false` | 经 httpht 连接 |
-| `httpht.host` | `http://server` | httpht 的 URL 前缀 |
+| `httpht.host` | `http://server` | httpht 的 URL 前缀；见 httpht |
 | `conns` | `2` | 连接池中的会话数 |
-| `mode` | `pac` | `pac`、`global` 或 `direct` |
+| `mode` | `pac` | `pac`、`global` 或 `direct`；见分流 |
 | `rules` | 中国大陆列表 | 见分流 |
 | `dns` | 见 DNS | DNS over HTTPS 服务器 |
 | `expose` | | 要暴露的服务，`{"名字": "host:port"}`；见反向代理 |
+| `api` | | 面板 API；见 API |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
 | `log` | `info` | `error`、`warn`、`info` 或 `debug` |
 
-### httpht 与 CDN
+### API
+
+| 字段 | 默认 | |
+|---|---|---|
+| `api.listen` | 无 | API 的 TCP 地址，如 `127.0.0.1:9090` |
+| `api.secret` | 有 `listen` 时必填 | 每个请求携带的 bearer token |
+| `api.ui` | 无 | 仅客户端：面板文件目录，在 `/ui/` 提供 |
+
+`api` 不进入链接。
+
+### 完整示例
+
+服务端，包含全部字段：alice 限速下行 100 Mbit/s、上行 20 Mbit/s，每月
+500 GB，可在反代端口暴露 `/music` 与 `ssh`；bob 被禁用。
 
 ```json
 {
-  "httpht": {"enable": true, "host": "https://cdn.example.com:443/any/prefix"},
-  "server": "104.16.1.1:443",
-  "server-key": "…",
-  "private-key": "…"
+  "listen": ":443",
+  "private-key": "8yLu0YuJB0_Hsq5165zKYIatHQ9rdwf4Rjs3Wrs47Nw",
+  "users": [
+    {
+      "alias": "alice",
+      "key": "MpxcY7XpTUocvZwhgDYcZsUmqxhZ61YxR_ACfXGmskQqmlI8DEYlZw",
+      "bandwidth": [100, 20],
+      "data": 500,
+      "expose": ["/music", "ssh"]
+    },
+    {
+      "alias": "bob",
+      "key": "JtgOQHKsEUFyCO6hb9D9JhKmSnzEsa_GY-FQOeQ9MIQ7Sys6wNZIWw",
+      "blocked": true
+    }
+  ],
+  "fallback": "127.0.0.1:80",
+  "udp": "on",
+  "httpht": {"enable": true},
+  "reverse": ":8080",
+  "api": {"listen": "127.0.0.1:9091", "secret": "a-long-random-string"},
+  "padding-rate": 0.1,
+  "log": "info"
 }
 ```
 
-`host` 是一个 URL，`https` 即开启 TLS。其 host 是 TLS SNI 和 `Host` 头，
-路径是自选前缀。`server` 若填写，则是实际拨号的地址，例如 CDN 优选 IP；否则用 URL 的 host。
-走 httpht 时 UDP 也经会话承载，`udp` 只决定 HTTP 版本：`force` 走 HTTP/3，
-QUIC 握手形如 Chrome，需 `https` URL；否则走 HTTP/1.1 或 HTTP/2。CDN 必须
-流式转发响应，不能整体缓冲。
+alice 的客户端，包含全部字段：在 `listen` 上做代理，同时暴露所在网络的
+两个服务；`httpht.host` 只在 `httpht.enable` 开启时使用。取默认值的字段
+可以省略。
 
-### 分流
+```json
+{
+  "server": "203.0.113.7:443",
+  "server-key": "6HUq25Bx-Rm0n-ZkunAYYRm7zsz8N1sXmqxxcMwCexI",
+  "private-key": "5sGfww_peZlbRXrdQEgz4fOdA1yM6aS65Jcm9mGjA0o",
+  "listen": "127.0.0.1:1080",
+  "udp": "on",
+  "httpht": {"enable": false, "host": "http://203.0.113.7:443"},
+  "conns": 2,
+  "mode": "pac",
+  "rules": [
+    "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
+    "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt",
+    "_DOMAIN-SUFFIX,github.com",
+    "!DOMAIN-KEYWORD,telemetry"
+  ],
+  "dns": ["https://223.5.5.5/dns-query", "https://1.1.1.1/dns-query"],
+  "expose": {"/music": "192.168.1.10:4533", "ssh": "192.168.1.1:22"},
+  "api": {"listen": "127.0.0.1:9090", "secret": "a-long-random-string", "ui": "/usr/local/share/zashboard"},
+  "padding-rate": 0.1,
+  "log": "info"
+}
+```
+
+示例中的密钥仅供演示：请用 `tsudoku keygen` 生成自己的密钥，`api.secret`
+用足够长的随机串。
+
+## Fallback
+
+所有握手失败的连接（扫描器、重放、浏览器）连同已发送的字节，原样转发给
+fallback。因此探测者只能看到 fallback：它的证书、页面、banner、时延。
+没有静默模式：一个沉默或以自己方式回应的服务端，会和所有其他 tsudoku
+服务端长得一样。
+
+fallback 可以是 `host:port`，或 `http://`、`https://` URL（等同
+`host:80`、`host:443`）。不发任何字节、等服务端先开口的探测，1 s 后即交给
+fallback，于是听到的是 fallback 的问候。开启 httpht 时，不属于 httpht 的
+HTTP 请求逐个交给 fallback，如同反向代理。
+
+服务端的 fallback 若是另一个 tsudoku 服务端，它就把那个服务端的客户端转发
+过去，因为这些握手它无法验证。它不需要那些客户端的任何密钥，也读不到它们
+的流量：
+
+```
+客户端 ──► A ──fallback──► B ──► 互联网
+```
+
+- 客户端的流量从 B 出去，只计入它在 B 上的配额。同一端口上 A 自己的用户从
+  A 出去。
+- 原生 UDP 过不了 fallback：`udp` 为 `on` 时客户端的 UDP 不通，为 `force`
+  时全部不通。为 `off` 时 UDP 经 TCP 会话承载。
+- A 与 B 都开启 httpht 时，httpht 也能通过：A 把不属于自己的请求交给 B。
+- 对 A 的探测，最终看到的是 B 的 fallback。
+
+## httpht
+
+`httpht.host` 是一个 URL，`https` 即开启 TLS。其 host 是 TLS SNI 和 `Host`
+头，路径是自选前缀。`server` 若填写，则是实际拨号的地址，例如 CDN 优选 IP；
+否则用 URL 的 host。走 httpht 时 UDP 也经会话承载，`udp` 只决定 HTTP 版本：
+`force` 走 HTTP/3，QUIC 握手形如 Chrome，需 `https` URL；否则走 HTTP/1.1 或
+HTTP/2。中间的 CDN 必须流式转发响应，不能整体缓冲。
+
+## 分流
 
 `mode` 决定目标去向：
 
 - `pac`：按 `rules`；未命中的走服务端。
-- `global`：全部走服务端。
+- `global`：全部走服务端，或 API 中 `GLOBAL` 选择的去向。
 - `direct`：全部直连。
 
 无论何种模式，广告与跟踪一律拒绝（[秋风广告规则](https://github.com/TG-Twilight/AWAvenue-Ads-Rule)），
 本地目标一律直连：环回、私有（如 `192.168.0.0/16`）、链路本地与共享地址
 （`100.64.0.0/10`，Tailscale 所用），以及不含点或以 `.local`、`.localhost`、
 `.lan`、`.internal`、`.home.arpa` 结尾的域名。`global` 与 `direct` 模式只保留 `!` 规则。
+API 可在运行时切换模式；只有 `pac` 用到的列表在首次切到 `pac` 时下载。
 
 `rules` 的每一项是规则列表 URL 或单条规则，前缀表示动作：
 
@@ -373,7 +338,7 @@ example.com                   仅该域名
 GitHub 上的列表还会从 `raw.githubusercontent.com` 获取。
 缓存位于用户缓存目录下的 `tsudoku/rules`，上限 32 MiB，最久未使用的先淘汰。
 
-### DNS
+## DNS
 
 走服务端的目标以域名原样发送、不在本地解析，由服务端的解析器回答，不受
 本地 DNS 污染。只有直连的目标才在本地解析，且经 DNS over HTTPS。因此在
@@ -402,45 +367,8 @@ GitHub 上的列表还会从 `raw.githubusercontent.com` 获取。
 浏览器、ssh、Minecraft ──► 203.0.113.7:8080 ══ tsudoku ══ 家里的客户端 ──► 192.168.1.1:80
 ```
 
-服务端（203.0.113.7）开一个反代端口，并允许该用户使用的名字：
-
-```json
-{
-  "listen": ":443",
-  "reverse": ":8080",
-  "private-key": "服务端私钥",
-  "users": [
-    {"alias": "home", "key": "用户凭据",
-     "expose": ["/music", "/", "ssh", "minecraft"]}
-  ],
-  "fallback": "www.example.com:443"
-}
-```
-
-家里的客户端把这些名字对应到服务：
-
-```json
-{
-  "server": "203.0.113.7:443",
-  "server-key": "服务端公钥",
-  "private-key": "用户私钥",
-  "expose": {
-    "/music": "127.0.0.1:4533",
-    "/": "192.168.1.1:80",
-    "ssh": "192.168.1.10:22",
-    "minecraft": "192.168.1.20:25565"
-  }
-}
-```
-
-| 访客 | 到达 |
-|---|---|
-| `http://203.0.113.7:8080/music/` | Navidrome，需设 `ND_BASEURL=/music` |
-| `http://203.0.113.7:8080/` | OpenWrt 的 LuCI |
-| `ssh -p 8080 user@203.0.113.7` | SSH 服务器 |
-| Minecraft，服务器地址 `203.0.113.7:8080` | Minecraft 服务器 |
-
-服务端凭头几个字节区分协议。名字可以是：
+服务端的 `reverse` 开启这个端口，每个用户的 `expose` 列出它可用的名字；家里
+客户端的 `expose` 把名字对应到服务。服务端凭头几个字节区分协议。名字可以是：
 
 | 名字 | 接收 |
 |---|---|
@@ -476,72 +404,30 @@ HTTP 请求逐个路由，因此一个连接可以访问多个服务：先找最
 客户端配置也可以是一个链接：
 
 ```
-tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?mode=global&udp=off#name
+tsudoku://SERVER-KEY:PRIVATE-KEY@203.0.113.7:443?mode=global&udp=off#name
 ```
 
 服务端公钥与用户私钥作为用户名与密码，服务端作为 host，其余与默认值不同
 的字段作为同名查询参数，值为 JSON，字符串也可直接写。
+`tsudoku link -c client.json` 打印配置的链接，`tsudoku -link 'tsudoku://…'`
+运行它。
 
-```sh
-./tsudoku -c server.json          # 运行服务端或客户端
-./tsudoku link -c client.json     # 打印客户端的链接
-./tsudoku -link 'tsudoku://…'     # 运行链接对应的客户端
-```
+## HTTP API
 
-## Docker
+设了 `api.listen` 时，客户端提供 mihomo（Clash.Meta）的 HTTP API（在
+tsudoku 有对应概念的范围内），服务端提供其用户的只读 API。两者的说明见
+[入门](docs/getting-started.zh_CN.md#api-参考)。
 
-镜像运行服务端。首次启动时由环境变量写出配置，此后每次启动都为每个用户打
-印一条链接：
-
-```sh
-docker build -t tsudoku .         # 或 make docker
-docker run -d --name tsudoku --restart unless-stopped --network host \
-  -v tsudoku:/etc/tsudoku \
-  -e TSUDOKU_FALLBACK=www.example.com:443 \
-  -e TSUDOKU_HOST=example.com \
-  -e TSUDOKU_USERS=alice,bob \
-  tsudoku
-docker logs tsudoku
-```
-
-`docker-compose.yml` 用 `docker compose up -d` 做同样的事。
-
-| 变量 | 默认 | |
-|---|---|---|
-| `TSUDOKU_FALLBACK` | 必填 | `fallback` |
-| `TSUDOKU_PORT` | `443` | 端口，TCP 与 UDP |
-| `TSUDOKU_USERS` | `default` | 用户别名，逗号分隔 |
-| `TSUDOKU_UDP` | `on` | `udp`：`on` 或 `off` |
-| `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
-| `TSUDOKU_PADDING` | `0` | `padding-rate` |
-| `TSUDOKU_REVERSE` | | `reverse`：反向代理的 TCP 端口 |
-| `TSUDOKU_HOST` | 公网 IP | 链接中服务端的域名或地址 |
-| `TSUDOKU_HTTPHT_HOST` | | 链接中的 `httpht.host`，如 CDN 的 URL |
-| `TZ` | UTC | 流量配额所用的时区 |
-
-`TSUDOKU_HOST` 以上的变量只在首次启动时读取：此后配置就是
-`/etc/tsudoku/server.json`，照常编辑，重启后生效；预先放好的则原样使用。
-`TSUDOKU_HOST` 与 `TSUDOKU_HTTPHT_HOST` 在每次打印链接时读取。未设
-`TSUDOKU_HOST` 时，向 api.ipify.org、ifconfig.me 或 icanhazip.com 查询公
-网 IPv4 地址。
-
-```sh
-docker exec tsudoku tsudoku-link            # 所有用户的链接
-docker exec tsudoku tsudoku-link alice      # alice 的
-docker exec tsudoku tsudoku-user add carol  # 新用户及其链接
-docker exec tsudoku tsudoku-user del carol
-docker exec tsudoku tsudoku-user list
-docker restart tsudoku                      # 增删的用户生效
-```
-
-服务端只需要用户的凭据，链接却需要用户的私钥：镜像把它们存在
-`/etc/tsudoku/clients/ALIAS.json`，仅 root 可读。链接发出后删掉该用户的文
-件，用户不受影响，只是不能再打印其链接。链接的端口、`udp` 与
-`padding-rate` 取自 `server.json`，其余客户端字段取自用户的文件，例如
-`"mode": "global"` 或 `"udp": "force"`。
-
-用 `--network host` 时服务端监听宿主机的端口。用 `-p` 时，TCP 与 UDP 映射
-同一端口：`-p 443:443/tcp -p 443:443/udp`。
+- 客户端 API 可列出与关闭连接，推送流量、内存与日志，列出规则与列表，
+  重新下载列表，测试延迟，清空 DNS 缓存，切换模式、日志级别与全局模式的
+  去向。服务端、`DIRECT` 与 `REJECT` 是其代理，`GLOBAL` 是全局模式的选择器；
+  mihomo 的 `rule` 模式即 `pac`。所做修改不保存。
+- 服务端 API 报告每个用户的配置限额、当月用量、双向字节与速度、打开的会话
+  以及当前暴露的名字，并推送总流量。
+- 每个请求以 bearer token 携带 secret，WebSocket 也可用 `?token=`。secret
+  必填，因为客户端 API 显示客户端访问的每个目标；带着它，任何来源都可调用。
+- 客户端的字节数是应用发送与接收的字节；服务端的是线上字节，与配额的计法
+  相同。客户端只在开启 `api` 时跟踪连接。
 
 ## 许可证
 

@@ -1,4 +1,4 @@
-# A tsudoku server. See the Docker section of README.md.
+# A tsudoku server. See the Docker section of docs/getting-started.md.
 
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 ARG TARGETOS TARGETARCH
