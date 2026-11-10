@@ -33,10 +33,10 @@ func TestAdmit(t *testing.T) {
 		t.Fatal("unknown user admitted")
 	}
 	u, err := us.Admit(ua)
-	if err != nil || u.Count(999) {
+	if err != nil || u.Count(999, false) {
 		t.Fatal("user out of data early", err)
 	}
-	if !u.Count(1) || !u.Count(1) {
+	if !u.Count(1, false) || !u.Count(1, false) {
 		t.Fatal("user not out of data")
 	}
 	if _, err := us.Admit(ua); err != ErrDenied {
@@ -59,21 +59,21 @@ func TestTrack(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := us.Admit(ua)
-	u.Count(1234)
+	u.Count(1234, false)
 	save()
 	a.Alias = "renamed" // keeps the usage
 	us, _ = New([]Config{a})
 	if _, err := us.Track(path); err != nil {
 		t.Fatal(err)
 	}
-	if u, _ := us.Admit(ua); u.used.Load() != 1234 {
-		t.Fatalf("restored %d", u.used.Load())
+	if u, _ := us.Admit(ua); u.used() != 1234 {
+		t.Fatalf("restored %d", u.used())
 	}
 	// Usage of an earlier month is not.
 	os.WriteFile(path, []byte(`{"month":"2000-01","used":{"`+us.all[0].uid+`":5}}`), 0o600)
 	us, _ = New([]Config{a})
 	us.Track(path)
-	if us.all[0].used.Load() != 0 {
+	if us.all[0].used() != 0 {
 		t.Fatal("restored an earlier month")
 	}
 }

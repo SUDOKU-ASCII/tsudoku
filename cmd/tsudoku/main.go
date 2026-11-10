@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/SUDOKU-ASCII/tsudoku/api"
 	"github.com/SUDOKU-ASCII/tsudoku/doh"
 	"github.com/SUDOKU-ASCII/tsudoku/httpht"
 	"github.com/SUDOKU-ASCII/tsudoku/internal/logs"
@@ -42,6 +43,7 @@ type config struct {
 	UDP         string       `json:"udp"`             // native UDP: off, on, or for a client, force
 	HTTPHT      httphtConfig `json:"httpht,omitzero"` // server: also accept httpht; client: connect over it
 	Log         string       `json:"log,omitempty"`   // error, warn, info or debug; absent: info
+	API         apiConfig    `json:"api,omitzero"`    // client: mihomo's API; server: the users, read only
 
 	Users    []users.Config `json:"users,omitempty"`    // server
 	Fallback string         `json:"fallback,omitempty"` // server: host:port or http(s) URL for probes
@@ -59,6 +61,29 @@ type config struct {
 type httphtConfig struct {
 	Enable bool   `json:"enable,omitempty"`
 	Host   string `json:"host,omitempty"` // client: URL prefix; absent: http://server
+}
+
+type apiConfig struct {
+	Listen string `json:"listen,omitempty"`
+	Secret string `json:"secret,omitempty"`
+	UI     string `json:"ui,omitempty"` // client: a dashboard's directory, served at /ui/
+}
+
+// serve serves the API h makes on a.Listen, if given, in the background.
+func (a *apiConfig) serve(h func() http.Handler) error {
+	if a.Listen == "" {
+		return nil
+	}
+	if a.Secret == "" {
+		return errors.New("api.secret: required: the API shows and changes what the proxy carries")
+	}
+	ln, err := net.Listen("tcp", a.Listen)
+	if err != nil {
+		return err
+	}
+	logs.Info.Printf("api on %s", ln.Addr())
+	go func() { fatal(api.Serve(ln, a.Secret, h())) }()
+	return nil
 }
 
 func defaults() config { return config{UDP: "on", Conns: 2} }
@@ -161,7 +186,7 @@ func (cfg *config) link() (string, error) {
 	json.Unmarshal(b, &def)
 	q := url.Values{}
 	for k, v := range m {
-		if k == "server" || k == "server-key" || k == "private-key" || bytes.Equal(v, def[k]) {
+		if k == "server" || k == "server-key" || k == "private-key" || k == "api" || bytes.Equal(v, def[k]) {
 			continue
 		}
 		var s string
@@ -231,6 +256,10 @@ func run(cfg *config, path string) error {
 	}()
 	srv := proxy.NewServer(hs, fb, web)
 	srv.Users = us
+	err = cfg.API.serve(func() http.Handler { return (&api.Server{Users: us, Exposed: srv.Exposed}).Handler() })
+	if err != nil {
+		return err
+	}
 	if cfg.Reverse != "" {
 		rln, err := (&net.ListenConfig{KeepAlive: doh.KeepAlive}).Listen(context.Background(), "tcp", cfg.Reverse)
 		if err != nil {
@@ -324,6 +353,17 @@ func client(cfg *config) error {
 	}
 	if len(cfg.Expose) > 0 {
 		if err := cl.Expose(cfg.Expose); err != nil {
+			return err
+		}
+	}
+	if cfg.API.Listen != "" {
+		cl.Track = proxy.NewTracker()
+		listen := ""
+		if serve {
+			listen = cfg.Listen
+		}
+		ac := &api.Client{Proxy: cl, DNS: dns, Name: cfg.Server, Listen: listen}
+		if err := cfg.API.serve(func() http.Handler { return ac.Handler(cfg.API.UI) }); err != nil {
 			return err
 		}
 	}

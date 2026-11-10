@@ -133,6 +133,7 @@ func (s *Server) ServeUDP(pc *net.UDPConn) error {
 		}
 		useBBR(qc)
 		go func() {
+			defer p.user.Session()()
 			var who string // for the log; "" costs nothing to log
 			if logs.Debug.On() {
 				who = p.user.String() + " › " + qc.RemoteAddr().String()

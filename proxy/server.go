@@ -75,6 +75,7 @@ func (s *Server) serveConn(c net.Conn) {
 		s.fallback.serve(c, p.sent, &s.dialer)
 		return
 	}
+	defer u.Session()()
 	p.Conn = u.Wire(c, len(p.sent))
 	p.pass()
 	sess := mux.Server(u.Throttle(sc))

@@ -51,9 +51,13 @@ type User struct {
 	uid      string // hex
 	blocked  bool
 	expose   []string
+	mbps     [2]float64 // [down, up] as configured
 	down, up *bucket
 	limit    uint64        // bytes a month; 0: unlimited
-	used     atomic.Uint64 // wire bytes this month
+	rx, tx   atomic.Uint64 // wire bytes from and to the user since start
+	base     atomic.Uint64 // plus rx and tx, modulo 2⁶⁴: wire bytes this month
+	told     atomic.Bool   // that the quota is used up, this month
+	sessions atomic.Int32
 }
 
 func New(cfgs []Config) (*Users, error) {
@@ -74,6 +78,7 @@ func New(cfgs []Config) (*Users, error) {
 			u.alias = u.uid
 		}
 		if len(c.Bandwidth) == 2 {
+			u.mbps = [2]float64(c.Bandwidth)
 			u.down, u.up = newBucket(c.Bandwidth[0]), newBucket(c.Bandwidth[1])
 		}
 		us.byUID[uid] = u
@@ -93,7 +98,7 @@ func (us *Users) Admit(uid session.UID) (*User, error) {
 		return nil, nil
 	}
 	u := us.byUID[uid]
-	if u == nil || u.blocked || u.limit > 0 && u.used.Load() >= u.limit {
+	if u == nil || u.blocked || u.limit > 0 && u.used() >= u.limit {
 		return u, ErrDenied
 	}
 	return u, nil
@@ -121,20 +126,34 @@ func (u *User) MayExpose(name string) bool {
 	return false
 }
 
-// Count charges n wire bytes and reports whether the quota is used up,
-// at which point the caller ends what carried them.
-func (u *User) Count(n int) (over bool) {
+// Count charges n wire bytes, to the user if down, else from the user, and
+// reports whether the quota is used up, at which point the caller ends what
+// carried them.
+func (u *User) Count(n int, down bool) (over bool) {
 	if u == nil || n <= 0 {
 		return false
 	}
-	t := u.used.Add(uint64(n))
-	if u.limit == 0 || t < u.limit {
+	c := &u.rx
+	if down {
+		c = &u.tx
+	}
+	c.Add(uint64(n))
+	if u.limit == 0 || u.used() < u.limit {
 		return false
 	}
-	if t-uint64(n) < u.limit {
+	if !u.told.Swap(true) {
 		logs.Info.Printf("%s › data used up, sessions end", u.alias)
 	}
 	return true
+}
+
+// used returns the wire bytes this month. Counting adds only to rx or tx,
+// so that it costs one atomic add.
+func (u *User) used() uint64 { return u.base.Load() + u.rx.Load() + u.tx.Load() }
+
+func (u *User) setUsed(n uint64) {
+	u.base.Store(n - u.rx.Load() - u.tx.Load())
+	u.told.Store(false)
 }
 
 // Wire counts the bytes on c, once sent of them already read, and closes
@@ -143,7 +162,7 @@ func (u *User) Wire(c net.Conn, sent int) net.Conn {
 	if u == nil {
 		return c
 	}
-	if u.Count(sent) {
+	if u.Count(sent, false) {
 		c.Close()
 	}
 	return &wire{c, u}
@@ -156,7 +175,7 @@ type wire struct {
 
 func (w *wire) Read(b []byte) (int, error) {
 	n, err := w.Conn.Read(b)
-	if w.u.Count(n) {
+	if w.u.Count(n, false) {
 		w.Conn.Close()
 	}
 	return n, err
@@ -164,10 +183,19 @@ func (w *wire) Read(b []byte) (int, error) {
 
 func (w *wire) Write(b []byte) (int, error) {
 	n, err := w.Conn.Write(b)
-	if w.u.Count(n) {
+	if w.u.Count(n, true) {
 		w.Conn.Close()
 	}
 	return n, err
+}
+
+// Session counts a session of the user until end is called.
+func (u *User) Session() (end func()) {
+	if u == nil {
+		return func() {}
+	}
+	u.sessions.Add(1)
+	return func() { u.sessions.Add(-1) }
 }
 
 // Up waits until n bytes of payload may pass from the user; Down, to the
@@ -206,6 +234,42 @@ func (t throttled) Read(b []byte) (int, error) {
 func (t throttled) Write(b []byte) (int, error) {
 	t.u.Down(len(b))
 	return t.ReadWriteCloser.Write(b)
+}
+
+// Stat is a user's state, for the API.
+type Stat struct {
+	User      *User      `json:"-"`
+	Alias     string     `json:"alias"`
+	UID       string     `json:"uid"`
+	Blocked   bool       `json:"blocked"`
+	Bandwidth [2]float64 `json:"bandwidth"` // [down, up] Mbit/s; 0: unlimited
+	Quota     uint64     `json:"quota"`     // bytes a month; 0: unlimited
+	Month     string     `json:"month"`
+	Used      uint64     `json:"used"`     // wire bytes this month
+	Down      uint64     `json:"down"`     // wire bytes to the user since start
+	Up        uint64     `json:"up"`       // wire bytes from the user since start
+	Sessions  int        `json:"sessions"` // open now
+	Expose    []string   `json:"expose"`   // names the user may expose
+}
+
+// Stats returns the users' state, in the order configured.
+func (us *Users) Stats() []Stat {
+	us.mu.Lock()
+	m := us.month
+	us.mu.Unlock()
+	if m == "" {
+		m = month(time.Now())
+	}
+	st := make([]Stat, len(us.all))
+	for i, u := range us.all {
+		st[i] = Stat{User: u, Alias: u.alias, UID: u.uid, Blocked: u.blocked, Bandwidth: u.mbps, Quota: u.limit,
+			Month: m, Used: u.used(), Down: u.tx.Load(), Up: u.rx.Load(),
+			Sessions: int(u.sessions.Load()), Expose: u.expose}
+		if st[i].Expose == nil {
+			st[i].Expose = []string{}
+		}
+	}
+	return st
 }
 
 // bucket is a token bucket that goes into debt, so that a burst need not
@@ -269,7 +333,7 @@ func (us *Users) Track(path string) (save func(), err error) {
 		}
 		if f.Month == us.month {
 			for _, u := range us.all {
-				u.used.Store(f.Used[u.uid])
+				u.setUsed(f.Used[u.uid])
 			}
 		}
 	}
@@ -284,7 +348,7 @@ func (us *Users) Track(path string) (save func(), err error) {
 
 func (us *Users) total() (t uint64) {
 	for _, u := range us.all {
-		t += u.used.Load()
+		t += u.used()
 	}
 	return t
 }
@@ -296,7 +360,7 @@ func (us *Users) save() {
 	if m := month(time.Now()); m != us.month {
 		us.month, us.saved = m, ^uint64(0)
 		for _, u := range us.all {
-			u.used.Store(0)
+			u.setUsed(0)
 		}
 		logs.Info.Printf("users › %s · data usage starts over", m)
 	}
@@ -306,7 +370,7 @@ func (us *Users) save() {
 	}
 	f := usage{Month: us.month, Used: make(map[string]uint64)}
 	for _, u := range us.all {
-		if n := u.used.Load(); n > 0 {
+		if n := u.used(); n > 0 {
 			f.Used[u.uid] = n
 		}
 	}

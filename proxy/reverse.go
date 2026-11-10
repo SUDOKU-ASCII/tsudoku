@@ -84,14 +84,19 @@ func parseNames(b []byte) (names []string) {
 // made when the reverse port opens.
 type exposed struct {
 	mu sync.Mutex
-	m  map[string]*mux.Session
+	m  map[string]exposer
 }
 
-func (e *exposed) add(name string, sess *mux.Session) bool {
+type exposer struct {
+	sess *mux.Session
+	user *users.User
+}
+
+func (e *exposed) add(name string, sess *mux.Session, u *users.User) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.m != nil {
-		e.m[name] = sess
+		e.m[name] = exposer{sess, u}
 	}
 	return e.m != nil
 }
@@ -100,7 +105,7 @@ func (e *exposed) remove(names []string, sess *mux.Session) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, n := range names {
-		if e.m[n] == sess {
+		if e.m[n].sess == sess {
 			delete(e.m, n)
 		}
 	}
@@ -109,7 +114,21 @@ func (e *exposed) remove(names []string, sess *mux.Session) {
 func (e *exposed) get(name string) *mux.Session {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.m[name]
+	return e.m[name].sess
+}
+
+// Exposed returns the names exposed now, by user, sorted.
+func (s *Server) Exposed() map[*users.User][]string {
+	s.exposed.mu.Lock()
+	defer s.exposed.mu.Unlock()
+	m := make(map[*users.User][]string)
+	for n, e := range s.exposed.m {
+		m[e.user] = append(m[e.user], n)
+	}
+	for _, names := range m {
+		slices.Sort(names)
+	}
+	return m
 }
 
 // route returns the name an HTTP request for host and path asks for: the
@@ -127,8 +146,8 @@ func (e *exposed) route(host, path string) (string, *mux.Session) {
 			if n == "" {
 				n = "/"
 			}
-			if sess := e.m[n]; sess != nil {
-				return n, sess
+			if e := e.m[n]; e.sess != nil {
+				return n, e.sess
 			}
 			if p == "" {
 				break
@@ -149,7 +168,7 @@ func (s *Server) expose(st *mux.Stream, sess *mux.Session, u *users.User) {
 	reply := make([]byte, len(names))
 	var taken []string
 	for i, n := range names {
-		if c, err := exposeName(n); err != nil || c != n || !u.MayExpose(n) || !s.exposed.add(n, sess) {
+		if c, err := exposeName(n); err != nil || c != n || !u.MayExpose(n) || !s.exposed.add(n, sess, u) {
 			reply[i] = 1
 			continue
 		}
@@ -182,7 +201,7 @@ func refused(names []string, reply []byte) string {
 func (s *Server) ServeReverse(ln net.Listener) error {
 	s.exposed.mu.Lock()
 	if s.exposed.m == nil {
-		s.exposed.m = make(map[string]*mux.Session)
+		s.exposed.m = make(map[string]exposer)
 	}
 	s.exposed.mu.Unlock()
 	web := make(conns)

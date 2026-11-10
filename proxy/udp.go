@@ -83,7 +83,7 @@ func (s *udpServer) ReadFrom(b []byte) (int, net.Addr, error) {
 		switch {
 		case u == nil:
 			s.accept(pkt, from)
-		case u.user.Count(n):
+		case u.user.Count(n, false):
 			s.forget(from)
 		case bytes.Equal(pkt, u.hello): // the server hello was lost
 			s.pc.WriteToUDPAddrPort(u.reply, from)
@@ -104,13 +104,13 @@ func (s *udpServer) accept(hello []byte, from netip.AddrPort) {
 	if err == nil {
 		user, err = s.users.Admit(uid)
 	}
-	if err != nil || user.Count(len(hello)+len(reply)) {
+	if err != nil || user.Count(len(hello), false) || user.Count(len(reply), true) {
 		return // no reply, as from a closed port
 	}
 	now := time.Now()
 	u := &udpPeer{addr: net.UDPAddrFromAddrPort(from), p: p, user: user, hello: bytes.Clone(hello), reply: reply, seen: now}
 	u.send = func(b []byte) error {
-		if user.Count(len(b)) {
+		if user.Count(len(b), true) {
 			s.forget(from)
 			return nil
 		}

@@ -77,4 +77,29 @@ func TestRoute(t *testing.T) {
 	if rt.Match("cn.example", netip.Addr{}) != Direct {
 		t.Error("direct")
 	}
+
+	// The mode changes at run time, and Route names the deciding rule.
+	rt, _ = New("global", []string{"cn.example", "!DOMAIN,ad.example"})
+	for _, c := range []struct {
+		mode, target string
+		act          Action
+		rule         string
+	}{
+		{"global", "cn.example", Proxy, ""},
+		{"global", "ad.example", Reject, "inline-reject"},
+		{"pac", "cn.example", Direct, "inline-direct"},
+		{"pac", "other.example", Proxy, ""},
+		{"pac", "nas", Direct, "local"},
+		{"direct", "other.example", Direct, ""},
+	} {
+		rt.SetMode(c.mode)
+		if a, rule := rt.Route(c.target, netip.Addr{}); a != c.act || rule != c.rule {
+			t.Errorf("%s %s: %v %q, want %v %q", c.mode, c.target, a, rule, c.act, c.rule)
+		}
+	}
+	rt.SetMode("global")
+	rt.SetGlobal(Direct)
+	if rt.Match("other.example", netip.Addr{}) != Direct {
+		t.Error("global, set to direct")
+	}
 }

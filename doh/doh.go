@@ -105,6 +105,16 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]netip.Addr, error
 	}
 }
 
+// Flush empties the cache.
+func (r *Resolver) Flush() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	clear(r.cache)
+	r.mu.Unlock()
+}
+
 func closed(c chan struct{}) bool {
 	select {
 	case <-c:

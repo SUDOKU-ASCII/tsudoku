@@ -14,9 +14,11 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,36 +69,45 @@ const (
 // Router routes by mode and rules. A nil *Router sends everything through
 // the server.
 type Router struct {
-	other Action  // where targets no rule matches go
-	rules []*rule // by action
+	mode   atomic.Int32 // index in Modes
+	global atomic.Int32 // the Action of global mode
+	rules  []*rule      // by action
+
+	mu      sync.Mutex // over Start and load
+	clients []*http.Client
+	cache   cache
 }
 
+// Modes are the modes, by index.
+var Modes = [...]string{"pac", "global", "direct"}
+
 type rule struct {
-	act  Action
-	url  string // "" for rules given inline
-	list atomic.Pointer[list]
+	act     Action
+	name    string
+	url     string // "" for rules given inline
+	list    atomic.Pointer[list]
+	updated atomic.Int64 // Unix nanoseconds of the list's download
+	started atomic.Bool
+	refresh chan chan error // a download asked for, and where its error goes
 }
 
 // New returns a router for mode pac (the default), global or direct.
 // Rules are list URLs and single rules (see list), sending what they match
-// direct, or with a prefix ! nowhere and _ through the server. In pac mode
-// nil rules mean Default, and what no rule matches goes through the server;
-// global and direct modes send everything one way and keep only ! rules.
-// Ads go nowhere in every mode, and private addresses and localhost direct.
+// direct, or with a prefix ! nowhere and _ through the server; nil rules
+// mean Default. In pac mode, what no rule matches goes through the server;
+// global mode sends everything through the server, direct mode everything
+// direct, and both only heed ! rules. Ads go nowhere in every mode, and
+// private addresses and localhost direct.
 func New(mode string, rules []string) (*Router, error) {
-	rt := &Router{other: Proxy}
-	pac := mode == "" || mode == "pac"
-	switch {
-	case pac:
-		if rules == nil {
-			rules = Default
-		}
-	case mode == "direct":
-		rt.other = Direct
-	case mode != "global":
-		return nil, fmt.Errorf("route: unknown mode %q", mode)
+	rt := &Router{}
+	rt.global.Store(int32(Proxy))
+	if err := rt.SetMode(mode); err != nil {
+		return nil, err
 	}
-	rt.rules = append(rt.rules, &rule{act: Reject, url: Ads})
+	if rules == nil {
+		rules = Default
+	}
+	rt.rules = append(rt.rules, &rule{act: Reject, name: "ads", url: Ads})
 	var inline [Direct + 1][]string
 	for _, s := range rules {
 		s = strings.TrimSpace(s)
@@ -109,53 +120,107 @@ func New(mode string, rules []string) (*Router, error) {
 		}
 		s = strings.TrimSpace(s)
 		switch {
-		case s == "" || !pac && act != Reject:
+		case s == "":
 		case strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://"):
-			rt.rules = append(rt.rules, &rule{act: act, url: s})
+			rt.rules = append(rt.rules, &rule{act: act, name: rt.unique(path.Base(s)), url: s})
 		default:
 			inline[act] = append(inline[act], s)
 		}
 	}
 	for act, lines := range inline {
 		if len(lines) > 0 {
-			r := &rule{act: Action(act)}
+			r := &rule{act: Action(act), name: "inline-" + Action(act).String()}
 			r.list.Store(parse(strings.Join(lines, "\n")))
 			rt.rules = append(rt.rules, r)
 		}
+	}
+	for _, r := range rt.rules {
+		r.refresh = make(chan chan error, 1)
 	}
 	slices.SortStableFunc(rt.rules, func(a, b *rule) int { return int(a.act) - int(b.act) })
 	return rt, nil
 }
 
+// unique returns name, or if a list has it, name-2, name-3, …
+func (rt *Router) unique(name string) string {
+	n := name
+	for i := 2; slices.ContainsFunc(rt.rules, func(r *rule) bool { return r.name == n }); i++ {
+		n = fmt.Sprintf("%s-%d", name, i)
+	}
+	return n
+}
+
+// Mode returns the mode: pac, global or direct.
+func (rt *Router) Mode() string { return Modes[rt.mode.Load()] }
+
+// SetMode sets the mode, "" being pac, and loads the lists it heeds.
+func (rt *Router) SetMode(mode string) error {
+	if mode == "" {
+		mode = "pac"
+	}
+	i := slices.Index(Modes[:], mode)
+	if i < 0 {
+		return fmt.Errorf("route: unknown mode %q", mode)
+	}
+	rt.mode.Store(int32(i))
+	rt.load()
+	return nil
+}
+
+// Global returns where global mode sends targets: by default Proxy.
+func (rt *Router) Global() Action { return Action(rt.global.Load()) }
+
+// SetGlobal sets where global mode sends targets.
+func (rt *Router) SetGlobal(a Action) { rt.global.Store(int32(a)) }
+
 // Match routes a target given by name or, if ip is valid, by address.
-// Local targets are reached directly: loopback, private, link-local and
-// shared (CGNAT, as Tailscale uses) addresses, and names of no dot or
-// under a local suffix.
 func (rt *Router) Match(host string, ip netip.Addr) Action {
+	a, _ := rt.Route(host, ip)
+	return a
+}
+
+// Route is Match, and also returns the name of the rule that decided:
+// that of a list, "local", or "" when the mode did. Local targets are
+// reached directly: loopback, private, link-local and shared (CGNAT, as
+// Tailscale uses) addresses, and names of no dot or under a local suffix.
+func (rt *Router) Route(host string, ip netip.Addr) (Action, string) {
 	if rt == nil {
-		return Proxy
+		return Proxy, ""
 	}
 	var buf [8]uint64
 	var hs []uint64
 	if ip.IsValid() {
 		ip = ip.Unmap()
 		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || shared.Contains(ip) {
-			return Direct
+			return Direct, "local"
 		}
 	} else {
 		host = strings.ToLower(strings.TrimSuffix(host, "."))
 		if local(host) {
-			return Direct
+			return Direct, "local"
 		}
 		hs = names(host, buf[:0])
 	}
+	mode := rt.mode.Load()
 	for _, r := range rt.rules {
+		if mode != 0 && r.act != Reject {
+			break
+		}
 		if l := r.list.Load(); l != nil && l.match(host, hs, ip) {
-			return r.act
+			return r.act, r.name
 		}
 	}
-	return rt.other
+	switch mode {
+	case 1:
+		return rt.Global(), ""
+	case 2:
+		return Direct, ""
+	}
+	return Proxy, ""
 }
+
+// heeds reports whether the mode heeds r.
+func (rt *Router) heeds(r *rule) bool { return rt.mode.Load() == 0 || r.act == Reject }
 
 var shared = netip.MustParsePrefix("100.64.0.0/10")
 
@@ -173,35 +238,129 @@ func local(host string) bool {
 	return i < 0
 }
 
+// A List describes a rule list, or the rules given inline for an action.
+type List struct {
+	Name    string
+	URL     string // "" for rules given inline
+	Action  Action
+	Size    int       // rules, 0 until loaded
+	Updated time.Time // of the download; zero until loaded, or inline
+	Heeded  bool      // by the mode
+}
+
+// Lists describes the rules, in the order they are tried.
+func (rt *Router) Lists() []List {
+	if rt == nil {
+		return nil
+	}
+	ls := make([]List, len(rt.rules))
+	for i, r := range rt.rules {
+		ls[i] = List{Name: r.name, URL: r.url, Action: r.act, Heeded: rt.heeds(r)}
+		if l := r.list.Load(); l != nil {
+			ls[i].Size = l.size()
+		}
+		if t := r.updated.Load(); t != 0 {
+			ls[i].Updated = time.Unix(0, t)
+		}
+	}
+	return ls
+}
+
 // Start loads the lists from the cache, then downloads them in the
 // background, over each of clients in turn until one succeeds, every day
-// from then on. Until a list is loaded it matches nothing.
+// from then on. Until a list is loaded it matches nothing. Lists the mode
+// does not heed are loaded once it does.
 func (rt *Router) Start(clients ...*http.Client) {
-	c := openCache()
+	rt.mu.Lock()
+	rt.clients, rt.cache = clients, openCache()
+	rt.mu.Unlock()
+	rt.load()
+}
+
+// load starts the lists the mode heeds that have not started, once
+// Start has been called.
+func (rt *Router) load() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.clients == nil {
+		return
+	}
 	for _, r := range rt.rules {
-		if r.url == "" {
-			continue
+		if r.url != "" && rt.heeds(r) && !r.started.Swap(true) {
+			rt.run(r)
 		}
-		if b, ok := c.get(r.url); ok {
-			l := parse(string(b))
-			r.list.Store(l)
-			logs.Debug.Printf("route › %s · %d rules, cached", r.url, l.size())
-		}
-		go func() {
-			for {
-				wait := retry
-				if b, err := fetch(r.url, clients); err != nil {
-					logs.Warn.Printf("route › %s: %v", r.url, err)
-				} else {
-					l := parse(string(b))
-					r.list.Store(l)
-					logs.Info.Printf("route › %s · %d rules", r.url, l.size())
-					c.put(r.url, b)
-					wait = refresh
-				}
-				time.Sleep(wait + rand.N(wait/10))
+	}
+}
+
+// run loads r from the cache, then downloads it now, every day from then
+// on, and when asked by Refresh.
+func (rt *Router) run(r *rule) {
+	if b, t, ok := rt.cache.get(r.url); ok {
+		l := parse(string(b))
+		r.list.Store(l)
+		r.updated.Store(t.UnixNano())
+		logs.Debug.Printf("route › %s · %d rules, cached", r.url, l.size())
+	}
+	go func() {
+		var done chan error
+		for {
+			select {
+			case done = <-r.refresh: // asked for before the first download
+			default:
 			}
-		}()
+			wait := retry
+			b, err := fetch(r.url, rt.clients)
+			if err != nil {
+				logs.Warn.Printf("route › %s: %v", r.url, err)
+			} else {
+				l := parse(string(b))
+				r.list.Store(l)
+				r.updated.Store(time.Now().UnixNano())
+				logs.Info.Printf("route › %s · %d rules", r.url, l.size())
+				rt.cache.put(r.url, b)
+				wait = refresh
+			}
+			if done != nil {
+				done <- err
+				done = nil
+			}
+			t := time.NewTimer(wait + rand.N(wait/10))
+			select {
+			case <-t.C:
+			case done = <-r.refresh:
+				t.Stop()
+			}
+		}
+	}()
+}
+
+// Refresh downloads the list of that name now, and waits for it.
+func (rt *Router) Refresh(ctx context.Context, name string) error {
+	i := slices.IndexFunc(rt.rules, func(r *rule) bool { return r.name == name && r.url != "" })
+	if i < 0 {
+		return fmt.Errorf("route: no list %q", name)
+	}
+	r := rt.rules[i]
+	rt.mu.Lock()
+	if rt.clients == nil {
+		rt.mu.Unlock()
+		return errors.New("route: not started")
+	}
+	if !r.started.Swap(true) {
+		rt.run(r)
+	}
+	rt.mu.Unlock()
+	done := make(chan error, 1)
+	select {
+	case r.refresh <- done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -270,18 +429,23 @@ func (c cache) path(url string) string {
 	return filepath.Join(string(c), hex.EncodeToString(h[:8]))
 }
 
-func (c cache) get(url string) ([]byte, bool) {
+// get returns the list of url and when it was last written or read.
+func (c cache) get(url string) ([]byte, time.Time, bool) {
 	if c == "" {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	p := c.path(url)
+	fi, err := os.Stat(p)
+	if err != nil {
+		return nil, time.Time{}, false
+	}
 	b, err := os.ReadFile(p)
 	if err != nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 	now := time.Now()
 	os.Chtimes(p, now, now)
-	return b, true
+	return b, fi.ModTime(), true
 }
 
 func (c cache) put(url string, b []byte) {

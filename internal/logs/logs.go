@@ -12,6 +12,9 @@
 // A line below the level set costs a comparison, plus whatever its
 // arguments cost to make: calls whose arguments allocate, as on every
 // connection, are guarded with On.
+//
+// Subscribers, such as the API's log stream, receive the lines of their
+// own level, which may be below the level written.
 package logs
 
 import (
@@ -21,7 +24,9 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,8 +42,13 @@ const (
 var names = [...]string{"error", "warn", "info", "debug"}
 
 var (
-	level = Info
+	level atomic.Int32 // written to out
+	want  atomic.Int32 // made: the level written, or a subscriber's below it
 	color = terminal()
+
+	subMu sync.Mutex
+	subs  = map[chan<- Entry]Level{}
+	nsubs atomic.Int32
 
 	mu  sync.Mutex // serializes writes to out
 	out io.Writer  = os.Stderr
@@ -71,7 +81,11 @@ func terminal() bool {
 		(runtime.GOOS != "windows" || os.Getenv("WT_SESSION") != "")
 }
 
-// Set sets the level by name, "" leaving it at info, before anything logs.
+func init() { level.Store(int32(Info)); want.Store(int32(Info)) }
+
+func (l Level) String() string { return names[l] }
+
+// Set sets the level written by name, "" leaving it as it is.
 func Set(name string) error {
 	if name == "" {
 		return nil
@@ -80,21 +94,66 @@ func Set(name string) error {
 	if i < 0 {
 		return fmt.Errorf("log: %q is not error, warn, info or debug", name)
 	}
-	level = Level(i)
+	subMu.Lock()
+	level.Store(int32(i))
+	update()
+	subMu.Unlock()
 	return nil
 }
 
-// On reports whether lines of level l are written.
-func (l Level) On() bool { return l <= level }
+// Get returns the level written.
+func Get() Level { return Level(level.Load()) }
+
+// An Entry is a line of the log as a subscriber receives it, uncolored.
+type Entry struct {
+	Time    time.Time
+	Level   Level
+	Message string
+}
+
+// Subscribe returns the lines of level l and above from now on, until
+// cancel is called. Lines a slow subscriber has no room for are dropped.
+func Subscribe(l Level) (lines <-chan Entry, cancel func()) {
+	c := make(chan Entry, 256)
+	subMu.Lock()
+	subs[c] = l
+	update()
+	subMu.Unlock()
+	return c, func() {
+		subMu.Lock()
+		delete(subs, c)
+		update()
+		subMu.Unlock()
+	}
+}
+
+// update sets want; subMu is held.
+func update() {
+	nsubs.Store(int32(len(subs)))
+	w := Level(level.Load())
+	for _, l := range subs {
+		w = max(w, l)
+	}
+	want.Store(int32(w))
+}
+
+// On reports whether lines of level l are made: written or subscribed to.
+func (l Level) On() bool { return int32(l) <= want.Load() }
 
 func (l Level) Printf(format string, a ...any) {
-	if l <= level {
+	if l.On() {
 		l.printf(format, a...)
 	}
 }
 
 func (l Level) printf(format string, a ...any) {
 	now := time.Now()
+	if int32(l) > level.Load() || nsubs.Load() > 0 {
+		l.publish(now, fmt.Sprintf(format, a...))
+		if int32(l) > level.Load() {
+			return
+		}
+	}
 	p := bufs.Get().(*[]byte)
 	b := stamp((*p)[:0], now)
 	pad := "       "[len(labels[l]):]
@@ -119,6 +178,20 @@ func (l Level) printf(format string, a ...any) {
 		*p = b
 		bufs.Put(p)
 	}
+}
+
+func (l Level) publish(t time.Time, m string) {
+	e := Entry{t, l, strings.TrimSuffix(m, "\n")}
+	subMu.Lock()
+	for c, sl := range subs {
+		if l <= sl {
+			select {
+			case c <- e:
+			default:
+			}
+		}
+	}
+	subMu.Unlock()
 }
 
 // stamp appends "2006-01-02 15:04:05  ", dimmed on a terminal.

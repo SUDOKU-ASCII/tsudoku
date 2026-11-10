@@ -47,6 +47,8 @@ type Client struct {
 	// OpenUDP opens a UDP association through the server. By default it is
 	// a datagram stream on a session (UDP over TCP).
 	OpenUDP func() (Datagrams, error)
+	// Track keeps the connections, for the API; nil keeps none.
+	Track *Tracker
 }
 
 type slot struct {
@@ -204,10 +206,11 @@ var (
 	errReject  = errors.New("proxy: rejected by rule")
 )
 
-// connect reaches a, for the application at from, as routed: on a stream
-// through the server, directly, or not at all.
-func (c *Client) connect(from net.Addr, a addr) (conn net.Conn, err error) {
-	act := c.Router.Match(a.host, a.ip)
+// connect reaches a, for the application on app, which asked by proxy
+// type typ, as routed: on a stream through the server, directly, or not at
+// all.
+func (c *Client) connect(app net.Conn, typ string, a addr) (conn net.Conn, err error) {
+	act, rule := c.Router.Route(a.host, a.ip)
 	switch act {
 	case route.Reject:
 		err = errReject
@@ -219,9 +222,29 @@ func (c *Client) connect(from net.Addr, a addr) (conn net.Conn, err error) {
 		conn, err = c.OpenTCP(a.String())
 	}
 	if logs.Debug.On() {
-		logs.Debug.Printf("%v › tcp %v → %v%s", from, a, act, failure(err))
+		logs.Debug.Printf("%v › tcp %v → %v%s", app.RemoteAddr(), a, act, failure(err))
 	}
-	return conn, err
+	if err != nil {
+		return nil, err
+	}
+	return c.Track.conn(conn, c.tracked("tcp", typ, app, a, act, rule)), nil
+}
+
+// tracked describes a connection for the tracker.
+func (c *Client) tracked(network, typ string, app net.Conn, a addr, act route.Action, rule string) *Tracked {
+	if c.Track == nil {
+		return nil
+	}
+	return &Tracked{Network: network, Type: typ, Source: addrPort(app.RemoteAddr()), Inbound: addrPort(app.LocalAddr()),
+		Host: a.host, IP: a.ip, Port: a.port, Action: act, Rule: rule}
+}
+
+func addrPort(a net.Addr) netip.AddrPort {
+	if t, ok := a.(*net.TCPAddr); ok {
+		ap := t.AddrPort()
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	}
+	return netip.AddrPort{}
 }
 
 // DialProxy connects to address through the server, as an http.Transport
@@ -261,7 +284,7 @@ func (c *Client) socks(conn net.Conn, r *bufio.Reader) (net.Conn, error) {
 	}
 	switch req[1] {
 	case 1: // CONNECT
-		up, err := c.connect(conn.RemoteAddr(), a)
+		up, err := c.connect(conn, "Socks5", a)
 		if err != nil {
 			code := byte(1)
 			if err == errReject {
@@ -349,15 +372,16 @@ func (c *Client) associate(conn net.Conn, r io.Reader) error {
 				f := from
 				app.Store(&f)
 			}
-			act := c.Router.Match(a.host, a.ip)
+			act, rule := c.Router.Route(a.host, a.ip)
 			if act == route.Reject {
 				continue
 			}
 			if ways[act] == nil {
+				var d Datagrams
 				if act == route.Direct {
-					ways[act], err = c.direct()
+					d, err = c.direct()
 				} else {
-					ways[act], err = c.OpenUDP()
+					d, err = c.OpenUDP()
 				}
 				if logs.Debug.On() {
 					logs.Debug.Printf("%v › udp %v → %v%s", from, a, act, failure(err))
@@ -365,6 +389,8 @@ func (c *Client) associate(conn net.Conn, r io.Reader) error {
 				if err != nil {
 					continue
 				}
+				// Tracked as the target of its first datagram.
+				ways[act] = c.Track.datagrams(d, c.tracked("udp", "Socks5", conn, a, act, rule))
 				go back(ways[act])
 			}
 			ways[act].WriteDatagram(buf[3:n])
@@ -402,7 +428,11 @@ func (c *Client) http(conn net.Conn, r *bufio.Reader) (net.Conn, error) {
 		io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\n\r\n")
 		return nil, err
 	}
-	up, err := c.connect(conn.RemoteAddr(), a)
+	typ := "HTTP"
+	if req.Method == http.MethodConnect {
+		typ = "HTTPS"
+	}
+	up, err := c.connect(conn, typ, a)
 	if err == errReject {
 		io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\n\r\n")
 		return nil, err
