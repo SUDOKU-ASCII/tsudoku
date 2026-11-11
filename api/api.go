@@ -2,9 +2,9 @@
 // (Clash.Meta) that dashboards such as zashboard, metacubexd and yacd use;
 // on a server, a read-only API of its users. See docs/getting-started.md.
 //
-// Every request but a CORS preflight and the dashboard's files carries the
-// secret, as "Authorization: Bearer SECRET", or for a WebSocket as
-// ?token=SECRET. Streams are WebSockets when asked for, else JSON lines of
+// Given a secret, every request but a CORS preflight and the dashboard's
+// files carries it, as "Authorization: Bearer SECRET", or for a WebSocket
+// as ?token=SECRET. Streams are WebSockets when asked for, else JSON lines of
 // a chunked response.
 package api
 
@@ -24,7 +24,7 @@ import (
 	"golang.org/x/net/websocket"
 )
 
-// Serve serves h on ln, behind the secret, until ln fails.
+// Serve serves h on ln, behind the secret if not "", until ln fails.
 func Serve(ln net.Listener, secret string, h http.Handler) error {
 	srv := &http.Server{Handler: guard(secret, h), ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog: log.New(io.Discard, "", 0)}
@@ -32,7 +32,8 @@ func Serve(ln net.Listener, secret string, h http.Handler) error {
 }
 
 // guard answers CORS preflights, lets any origin in, as the secret guards
-// the API, and refuses requests without the secret, but for /ui/.
+// the API, and refuses requests without the secret, but for /ui/. With no
+// secret, it refuses nothing.
 func guard(secret string, h http.Handler) http.Handler {
 	want := []byte("Bearer " + secret)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +51,7 @@ func guard(secret string, h http.Handler) http.Handler {
 		if t := r.URL.Query().Get("token"); t != "" && isWebSocket(r) {
 			got = "Bearer " + t
 		}
-		if subtle.ConstantTimeCompare([]byte(got), want) != 1 && !strings.HasPrefix(r.URL.Path, "/ui") {
+		if secret != "" && subtle.ConstantTimeCompare([]byte(got), want) != 1 && !strings.HasPrefix(r.URL.Path, "/ui") {
 			fail(w, http.StatusUnauthorized, "Unauthorized")
 			return
 		}

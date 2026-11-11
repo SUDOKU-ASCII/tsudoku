@@ -212,4 +212,11 @@ func TestServer(t *testing.T) {
 	if code := call(t, "GET", srv.URL+"/users/bob", "", nil); code != http.StatusNotFound {
 		t.Errorf("GET /users/bob: %d", code)
 	}
+
+	// Without a secret, nothing is refused.
+	open := httptest.NewServer(guard("", s.Handler()))
+	defer open.Close()
+	if resp, err := http.Get(open.URL + "/users/alice"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Errorf("no secret: %v %v", resp.StatusCode, err)
+	}
 }

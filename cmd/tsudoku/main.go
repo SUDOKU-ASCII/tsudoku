@@ -74,14 +74,14 @@ func (a *apiConfig) serve(h func() http.Handler) error {
 	if a.Listen == "" {
 		return nil
 	}
-	if a.Secret == "" {
-		return errors.New("api.secret: required: the API shows and changes what the proxy carries")
-	}
 	ln, err := net.Listen("tcp", a.Listen)
 	if err != nil {
 		return err
 	}
 	logs.Info.Printf("api on %s", ln.Addr())
+	if a.Secret == "" {
+		logs.Warn.Printf("api › no secret: whatever reaches %s may use it, a web page in a browser too", ln.Addr())
+	}
 	go func() { fatal(api.Serve(ln, a.Secret, h())) }()
 	return nil
 }
