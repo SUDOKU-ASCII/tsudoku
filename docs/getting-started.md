@@ -1,10 +1,10 @@
 # Getting started
 
-<p align="center"><a href="getting-started.zh_CN.md">中文</a> · <a href="../README.md">README</a> · <a href="protocol.md">Protocol</a></p>
+<p align="center"><a href="getting-started.zh_CN.md">中文</a> · <a href="../README.md">README</a> · <a href="configuration.md">Configuration</a> · <a href="protocol.md">Protocol</a></p>
 
 This guide sets up a server and its clients, step by step, and documents
-the HTTP APIs. What each configuration field means is in the
-[README](../README.md#configuration).
+the HTTP APIs. What each configuration field means is in
+[configuration](configuration.md).
 
 - [Install](#install)
 - [Keys](#keys)
@@ -59,7 +59,7 @@ credential:  …
 
 A user can run keygen on their own machine and send only the credential,
 so that their private key never leaves it. Why no secret is shared is in
-the README, under [Keys](../README.md#keys).
+[configuration](configuration.md#keys).
 
 ## A server
 
@@ -113,8 +113,8 @@ curl -x socks5h://127.0.0.1:1080 https://www.example.com
 
 The client starts in `pac` mode: mainland China direct, the rest through
 the server. `"mode": "global"` sends everything through the server; the
-rules for other regions are in the README under
-[Routing](../README.md#routing).
+rules for other regions are in
+[configuration](configuration.md#routing).
 
 A client configuration can be handed out as a link instead, which holds
 the private key, so send it privately:
@@ -223,7 +223,7 @@ The server opens a reverse port and allows the user names:
   "private-key": "SERVER-PRIVATE-KEY",
   "users": [
     {"alias": "home", "key": "USER-CREDENTIAL",
-     "expose": ["/music", "/", "ssh", "minecraft"]}
+     "expose": ["/music", "/luci", "ssh", "minecraft"]}
   ],
   "fallback": "www.example.com:443"
 }
@@ -238,7 +238,7 @@ The home client maps those names to services:
   "private-key": "USER-PRIVATE-KEY",
   "expose": {
     "/music": "127.0.0.1:4533",
-    "/": "192.168.1.1:80",
+    "/luci": "http://192.168.1.1/",
     "ssh": "192.168.1.10:22",
     "minecraft": "192.168.1.20:25565"
   }
@@ -248,14 +248,18 @@ The home client maps those names to services:
 | visitor | reaches |
 |---|---|
 | `http://203.0.113.7:8080/music/` | Navidrome, with `ND_BASEURL=/music` |
-| `http://203.0.113.7:8080/` | OpenWrt's LuCI |
+| `http://203.0.113.7:8080/luci/` | OpenWrt's LuCI |
 | `ssh -p 8080 user@203.0.113.7` | the SSH server |
 | Minecraft, server `203.0.113.7:8080` | the Minecraft server |
 
+Navidrome is told its path; LuCI cannot be, so it is given as a URL, and
+the home client mounts it under `/luci` as it is.
+
 Open 8080/tcp in the server's firewall. The reverse port is plain HTTP:
 do not send passwords to an HTTP service over it from an untrusted
-network. How names match is in the README under
-[Reverse proxy](../README.md#reverse-proxy).
+network. How names match is in
+[configuration](configuration.md#reverse-proxy), and what mounting cannot
+do under [Mounting](configuration.md#mounting).
 
 ## Docker
 
@@ -332,8 +336,10 @@ Add `api` to `client.json`:
 "api": {"listen": "127.0.0.1:9090", "secret": "A-LONG-RANDOM-STRING", "ui": "/opt/zashboard"}
 ```
 
-`secret` is required: whoever has it sees every site the client visits
-and can close its connections. `openssl rand -hex 16` makes one. `ui`,
+`secret` is optional, but whoever can use the API sees every site the
+client visits and can close its connections; without a secret that is
+anyone who reaches the address, a web page in your browser too. `openssl
+rand -hex 16` makes one. `ui`,
 optional, is a directory of dashboard files, served at `/ui/`:
 
 ```sh
@@ -391,10 +397,10 @@ curl -H 'Authorization: Bearer A-LONG-RANDOM-STRING' http://127.0.0.1:9091/users
 
 ### Common
 
-- Every request carries the secret, as `Authorization: Bearer SECRET`,
-  but CORS preflights and, on a client, `/ui/`. A WebSocket may carry it
-  as `?token=SECRET` instead. Without it, the answer is `401
-  {"message": "Unauthorized"}`.
+- Given a secret, every request carries it, as `Authorization: Bearer
+  SECRET`, but CORS preflights and, on a client, `/ui/`. A WebSocket may
+  carry it as `?token=SECRET` instead. Without it, the answer is `401
+  {"message": "Unauthorized"}`. With no secret set, nothing is refused.
 - Any origin may call the API (`Access-Control-Allow-Origin: *`, and
   private network access is allowed): the secret is what guards it.
 - Bodies are JSON. Errors are `{"message": "…"}` with a 4xx or 5xx

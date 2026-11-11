@@ -1,9 +1,9 @@
 # 入门
 
-<p align="center"><a href="getting-started.md">English</a> · <a href="../README.zh_CN.md">README</a> · <a href="protocol.zh_CN.md">协议规范</a></p>
+<p align="center"><a href="getting-started.md">English</a> · <a href="../README.zh_CN.md">README</a> · <a href="configuration.zh_CN.md">配置</a> · <a href="protocol.zh_CN.md">协议规范</a></p>
 
 本文一步步搭建服务端与客户端，并说明 HTTP API。各配置字段的含义见
-[README](../README.zh_CN.md#配置)。
+[配置](configuration.zh_CN.md)。
 
 - [安装](#安装)
 - [密钥](#密钥)
@@ -57,7 +57,7 @@ credential:  …
 | `credential` | 不用 | 填入服务端 `users` 中该用户的 `key` |
 
 用户可以在自己的机器上运行 keygen，只把凭据发来，私钥就不会离开那台机器。
-为什么不共享任何秘密，见 README 的[密钥](../README.zh_CN.md#密钥)。
+为什么不共享任何秘密，见[配置](configuration.zh_CN.md#密钥)。
 
 ## 服务端
 
@@ -109,7 +109,7 @@ curl -x socks5h://127.0.0.1:1080 https://www.example.com
 ```
 
 客户端默认 `pac` 模式：中国大陆直连，其余走服务端。`"mode": "global"`
-则全部走服务端；其他地区的规则见 README 的[分流](../README.zh_CN.md#分流)。
+则全部走服务端；其他地区的规则见[配置](configuration.zh_CN.md#分流)。
 
 客户端配置也可以链接的形式发出。链接含有私钥，须私下发送：
 
@@ -213,7 +213,7 @@ B 的客户端连接 A，用 B 的公钥；原生 UDP 过不了 fallback，所�
   "private-key": "服务端私钥",
   "users": [
     {"alias": "home", "key": "用户凭据",
-     "expose": ["/music", "/", "ssh", "minecraft"]}
+     "expose": ["/music", "/luci", "ssh", "minecraft"]}
   ],
   "fallback": "www.example.com:443"
 }
@@ -228,7 +228,7 @@ B 的客户端连接 A，用 B 的公钥；原生 UDP 过不了 fallback，所�
   "private-key": "用户私钥",
   "expose": {
     "/music": "127.0.0.1:4533",
-    "/": "192.168.1.1:80",
+    "/luci": "http://192.168.1.1/",
     "ssh": "192.168.1.10:22",
     "minecraft": "192.168.1.20:25565"
   }
@@ -238,13 +238,16 @@ B 的客户端连接 A，用 B 的公钥；原生 UDP 过不了 fallback，所�
 | 访客 | 到达 |
 |---|---|
 | `http://203.0.113.7:8080/music/` | Navidrome，需设 `ND_BASEURL=/music` |
-| `http://203.0.113.7:8080/` | OpenWrt 的 LuCI |
+| `http://203.0.113.7:8080/luci/` | OpenWrt 的 LuCI |
 | `ssh -p 8080 user@203.0.113.7` | SSH 服务器 |
 | Minecraft，服务器地址 `203.0.113.7:8080` | Minecraft 服务器 |
 
+Navidrome 可以告诉它路径；LuCI 不能，所以写成 URL，由家里的客户端原样
+挂载在 `/luci` 下。
+
 在服务端防火墙放行 8080/tcp。反代端口是明文 HTTP：不要在不可信的网络上
-经它向 HTTP 服务发送密码。名字如何匹配见 README 的
-[反向代理](../README.zh_CN.md#反向代理)。
+经它向 HTTP 服务发送密码。名字如何匹配见[配置](configuration.zh_CN.md#反向代理)，
+挂载做不到的事见[挂载](configuration.zh_CN.md#挂载)。
 
 ## Docker
 
@@ -316,7 +319,8 @@ docker restart tsudoku                      # 增删的用户生效
 "api": {"listen": "127.0.0.1:9090", "secret": "一串足够长的随机字符", "ui": "/opt/zashboard"}
 ```
 
-`secret` 必填：拿到它的人能看到客户端访问的每个网站，并能关闭其连接。
+`secret` 可选，但能使用 API 的人能看到客户端访问的每个网站，并能关闭其
+连接；不设 secret 时，这就是能访问到该地址的任何人，包括你浏览器里的网页。
 `openssl rand -hex 16` 可生成一个。`ui` 可选，是面板文件所在目录，在
 `/ui/` 提供：
 
@@ -371,9 +375,9 @@ curl -H 'Authorization: Bearer 一串足够长的随机字符' http://127.0.0.1:
 
 ### 通用
 
-- 每个请求都带 secret：`Authorization: Bearer SECRET`；CORS 预检请求与
-  客户端的 `/ui/` 除外。WebSocket 也可以用 `?token=SECRET`。不带则得到
-  `401 {"message": "Unauthorized"}`。
+- 设置了 secret 时，每个请求都带它：`Authorization: Bearer SECRET`；CORS
+  预检请求与客户端的 `/ui/` 除外。WebSocket 也可以用 `?token=SECRET`。不带
+  则得到 `401 {"message": "Unauthorized"}`。未设置 secret 时不拒绝任何请求。
 - 任何来源都可调用 API（`Access-Control-Allow-Origin: *`，并允许私有网络
   访问）：保护它的是 secret。
 - 请求与应答体为 JSON。出错时为 `{"message": "…"}`，状态码 4xx 或 5xx；

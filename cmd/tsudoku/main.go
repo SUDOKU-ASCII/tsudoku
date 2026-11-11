@@ -5,7 +5,7 @@
 //	tsudoku -link LINK      run the client of a tsudoku:// link
 //	tsudoku link -c FILE    print the link of a client configuration
 //
-// See README.md for the configuration.
+// See docs/configuration.md for the configuration.
 package main
 
 import (
