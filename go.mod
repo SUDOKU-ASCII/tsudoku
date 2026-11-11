@@ -2,7 +2,7 @@ module github.com/SUDOKU-ASCII/tsudoku
 
 go 1.26.0
 
-toolchain go1.26.10
+toolchain go1.26.11
 
 require (
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.13
