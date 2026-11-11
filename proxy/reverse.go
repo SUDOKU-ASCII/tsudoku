@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -39,6 +40,15 @@ import (
 // no reverse port. Until the stream ends, the server opens streams of
 // mux.KindStream whose address is len(1) | name | the visitor's address,
 // and the client connects them to the name's service.
+//
+// A service is host:port, its connections relayed as they are, or an HTTP
+// URL, a mount, whose requests the client proxies to it with the name's
+// path replaced by the URL's (see mount). Its pages still ask for paths
+// outside the name, so the server takes a request that no name but a
+// root one (a host, or /) would, to the name of the page it comes from:
+// by Referer, or but for a navigation, which may be typed, by the cookie
+// mountCookie, set by the last navigation to a name. A navigation so
+// taken is redirected under the name.
 
 const sniffTimeout = 30 * time.Second
 
@@ -155,6 +165,48 @@ func (e *exposed) route(host, path string) (string, *mux.Session) {
 		}
 	}
 	return "", nil
+}
+
+// isRoot reports whether name, as route returns it, takes all the paths of
+// its host, or is none: a request for it may be claimed by another name.
+func isRoot(name string) bool {
+	_, p := namePath(name)
+	return p == "" || p == "/"
+}
+
+// mountCookie names the cookie of the last name below the root that a page
+// was opened under.
+const mountCookie = "tsudoku-mount"
+
+// claim returns the name below the root that a request routed to the root
+// belongs to: that of the page it was made from, by its Referer, or with
+// none, as for a WebSocket, but for a page itself, that of the last page
+// opened, by the cookie. A service that knows nothing of its name's path
+// makes such requests with paths of its own, such as /static/app.js.
+func (e *exposed) claim(r *http.Request, navigate bool) (string, *mux.Session) {
+	var path string
+	if ref := r.Header.Get("Referer"); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || u.Host != r.Host {
+			return "", nil
+		}
+		path = u.Path
+	} else if c, err := r.Cookie(mountCookie); err == nil && !navigate {
+		_, path = namePath(c.Value)
+	}
+	if path == "" {
+		return "", nil
+	}
+	if n, sess := e.route(r.Host, path); !isRoot(n) {
+		return n, sess
+	}
+	return "", nil
+}
+
+func setMountCookie(w http.ResponseWriter, r *http.Request, name string) {
+	if c, err := r.Cookie(mountCookie); err != nil || c.Value != name {
+		http.SetCookie(w, &http.Cookie{Name: mountCookie, Value: name, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	}
 }
 
 // expose takes the names a client exposes on st for as long as st stays
@@ -282,6 +334,9 @@ func (s *Server) reverseHTTP() http.Handler {
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetXForwarded()
 			r.Out.URL.Scheme, r.Out.URL.Host = "http", r.In.Host
+			if r.In.Host == "" { // HTTP/1.0: the address asked
+				r.Out.URL.Host = r.In.Context().Value(http.LocalAddrContextKey).(net.Addr).String()
+			}
 		},
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -294,6 +349,21 @@ func (s *Server) reverseHTTP() http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name, sess := s.exposed.route(r.Host, r.URL.Path)
+		navigate := r.Header.Get("Sec-Fetch-Mode") == "navigate"
+		if isRoot(name) {
+			if n, ss := s.exposed.claim(r, navigate); ss != nil {
+				if navigate { // keep the page under the name, for the Referer of what it asks for next
+					_, p := namePath(n)
+					to := &url.URL{Path: strings.TrimSuffix(p, "/") + r.URL.Path, RawPath: strings.TrimSuffix(p, "/") + r.URL.EscapedPath(), RawQuery: r.URL.RawQuery}
+					setMountCookie(w, r, n)
+					http.Redirect(w, r, to.String(), http.StatusTemporaryRedirect)
+					return
+				}
+				name, sess = n, ss
+			}
+		} else if navigate && sess != nil {
+			setMountCookie(w, r, name)
+		}
 		from, _ := net.ResolveTCPAddr("tcp", r.RemoteAddr)
 		if logs.Debug.On() {
 			logs.Debug.Printf("%v › reverse http %s%s → %s", from, r.Host, r.URL.Path, name)
@@ -343,20 +413,39 @@ func varint(b []byte) (v, n int) {
 	return 0, 0
 }
 
-// Expose serves names, each mapped to a local host:port, to the server's
-// reverse port. It returns at once, serving them on a session of their own
+// service is what a name exposes: a host:port connected to, or a mount.
+type service struct {
+	addr  string
+	mount *mount
+	web   conns // where a mount's streams go
+}
+
+// Expose serves names, each mapped to a local host:port, or to a URL to
+// mount, to the server's reverse port. It returns at once, serving them on a session of their own
 // that is dialed again whenever it ends.
 func (c *Client) Expose(services map[string]string) error {
-	byName := make(map[string]string, len(services))
+	byName := make(map[string]service, len(services))
+	var web conns
 	for n, t := range services {
 		name, err := exposeName(n)
 		if err != nil {
 			return fmt.Errorf("expose: %q: %w", n, err)
 		}
-		if _, _, err := net.SplitHostPort(t); err != nil {
-			return fmt.Errorf("expose: %q: %q is not host:port", n, t)
+		var svc service
+		if strings.Contains(t, "://") {
+			if svc.mount, err = newMount(name, t); err != nil {
+				return fmt.Errorf("expose: %q: %w", n, err)
+			}
+			if web == nil {
+				web = make(conns)
+				go serveMounts(web)
+			}
+			svc.web = web
+		} else if _, _, err := net.SplitHostPort(t); err != nil {
+			return fmt.Errorf("expose: %q: %q is neither host:port nor a URL", n, t)
 		}
-		byName[name] = t
+		svc.addr = t
+		byName[name] = svc
 	}
 	names := slices.Sorted(maps.Keys(byName))
 	go func() {
@@ -374,7 +463,7 @@ func (c *Client) Expose(services map[string]string) error {
 }
 
 // expose serves the names on one session until it ends.
-func (c *Client) expose(names []string, byName map[string]string) error {
+func (c *Client) expose(names []string, byName map[string]service) error {
 	sc, err := c.dial()
 	if err != nil {
 		return err
@@ -421,23 +510,27 @@ func (c *Client) expose(names []string, byName map[string]string) error {
 
 // serveExposed connects a stream the server opened to the service of the
 // name in its address, len(1) | name | the visitor's address.
-func serveExposed(st *mux.Stream, byName map[string]string) {
+func serveExposed(st *mux.Stream, byName map[string]service) {
 	b := st.Addr()
-	var name, target string
+	var name string
 	var from addr
 	err := errAddr
 	if len(b) > 0 && len(b) > int(b[0]) {
 		name = string(b[1 : 1+b[0]])
 		from, _, err = parseAddr(b[1+b[0]:])
 	}
-	target, ok := byName[name]
+	svc, ok := byName[name]
 	if err != nil || !ok {
 		st.Close()
 		return
 	}
-	t, err := net.DialTimeout("tcp", target, dialTimeout)
+	if svc.mount != nil {
+		svc.web <- &mounted{st, svc.mount}
+		return
+	}
+	t, err := net.DialTimeout("tcp", svc.addr, dialTimeout)
 	if logs.Debug.On() {
-		logs.Debug.Printf("%v › %s → %s%s", from, name, target, failure(err))
+		logs.Debug.Printf("%v › %s → %s%s", from, name, svc.addr, failure(err))
 	}
 	if err != nil {
 		st.Close()
