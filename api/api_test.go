@@ -137,9 +137,16 @@ func TestClient(t *testing.T) {
 		UploadTotal uint64 `json:"uploadTotal"`
 		Connections []connJSON
 	}
-	call(t, "GET", u+"/connections", "", &cs)
-	if len(cs.Connections) != 1 {
-		t.Fatalf("connections %+v", cs)
+	// The upload is counted when the write returns, which may be after
+	// the echo is read.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		call(t, "GET", u+"/connections", "", &cs)
+		if len(cs.Connections) != 1 {
+			t.Fatalf("connections %+v", cs)
+		}
+		if cs.UploadTotal == 5 || time.Now().After(deadline) {
+			break
+		}
 	}
 	k := cs.Connections[0]
 	if k.Upload != 5 || k.Download != 5 || k.Rule != "Local" || k.Chains[0] != "DIRECT" ||
