@@ -32,6 +32,8 @@ Every field of a configuration, and how each part behaves, is in
   waits for the server to send first; it relays it to a configured fallback
   service. A fallback can be another tsudoku server, whose clients are
   then relayed to it without their keys.
+- The server reaches targets directly or through a SOCKS5 server, TCP and
+  UDP, names unresolved, so that sing-box, say, routes them on.
 - One port serves TCP; native UDP, as QUIC streams inside sudoku
   datagrams, with BBR congestion control, which carries UDP and, if the
   client chooses, TCP; and httpht, which carries sessions in HTTP requests

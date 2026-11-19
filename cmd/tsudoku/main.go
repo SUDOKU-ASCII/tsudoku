@@ -48,6 +48,7 @@ type config struct {
 	Users    []users.Config `json:"users,omitempty"`    // server
 	Fallback string         `json:"fallback,omitempty"` // server: host:port or http(s) URL for probes
 	Reverse  string         `json:"reverse,omitempty"`  // server: the reverse port, where exposed names are served
+	Outbound string         `json:"outbound,omitempty"` // server: "direct", or socks5://[user:pass@]host:port that targets are reached through
 
 	Server    string            `json:"server,omitempty"`     // client: server host:port, or where to reach httpht.host
 	ServerKey string            `json:"server-key,omitempty"` // client: server public key
@@ -229,6 +230,10 @@ func run(cfg *config, path string) error {
 	if err != nil {
 		return err
 	}
+	out, err := proxy.ParseOutbound(cfg.Outbound)
+	if err != nil {
+		return err
+	}
 	ln, err := (&net.ListenConfig{KeepAlive: doh.KeepAlive}).Listen(context.Background(), "tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -256,6 +261,7 @@ func run(cfg *config, path string) error {
 	}()
 	srv := proxy.NewServer(hs, fb, web)
 	srv.Users = us
+	srv.Outbound = out
 	err = cfg.API.serve(func() http.Handler { return (&api.Server{Users: us, Exposed: srv.Exposed}).Handler() })
 	if err != nil {
 		return err
@@ -285,7 +291,11 @@ func run(cfg *config, path string) error {
 	if cfg.HTTPHT.Enable {
 		over += "+httpht"
 	}
-	logs.Info.Printf("server listening on %s · %s · %d users · fallback %s", ln.Addr(), over, len(cfg.Users), cfg.Fallback)
+	outbound := "direct"
+	if out != nil {
+		outbound = out.String()
+	}
+	logs.Info.Printf("server listening on %s · %s · %d users · fallback %s · outbound %s", ln.Addr(), over, len(cfg.Users), cfg.Fallback, outbound)
 	return srv.Serve(ln)
 }
 

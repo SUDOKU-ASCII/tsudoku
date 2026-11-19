@@ -22,6 +22,9 @@ type Server struct {
 	// Users limits the users; their handshakes go to the fallback when
 	// they are blocked or out of data. Nil: every user is unlimited.
 	Users *users.Users
+	// Outbound is the SOCKS5 server that targets are reached through;
+	// nil reaches them directly.
+	Outbound *Socks
 
 	hs       *session.Server
 	dialer   net.Dialer
@@ -99,8 +102,7 @@ func (s *Server) serveStream(st *mux.Stream, sess *mux.Session, u *users.User, w
 	case mux.KindStream:
 		s.connect(st, st.Addr(), who)
 	case mux.KindDatagram:
-		logs.Debug.Printf("%s · udp", who)
-		ServeDatagrams(st)
+		s.serveDatagrams(st, who)
 	case mux.KindExpose:
 		s.expose(st, sess, u)
 	default: // a kind from a later version
@@ -115,7 +117,12 @@ func (s *Server) connect(conn net.Conn, a []byte, who string) {
 		conn.Close()
 		return
 	}
-	c, err := s.dialer.Dial("tcp", t.String())
+	var c net.Conn
+	if s.Outbound != nil {
+		c, err = s.Outbound.dial(a)
+	} else {
+		c, err = s.dialer.Dial("tcp", t.String())
+	}
 	if logs.Debug.On() {
 		logs.Debug.Printf("%s · tcp %v%s", who, t, failure(err))
 	}
@@ -143,10 +150,18 @@ type Datagrams interface {
 	Close() error
 }
 
-// ServeDatagrams relays an association through a socket of its own.
-func ServeDatagrams(d Datagrams) {
+// serveDatagrams relays an association through a socket of its own, or
+// an association of the outbound's.
+func (s *Server) serveDatagrams(d Datagrams, who string) {
 	defer d.Close()
-	u, err := listenDatagrams(resolve)
+	var u Datagrams
+	var err error
+	if s.Outbound != nil {
+		u, err = s.Outbound.associate()
+	} else {
+		u, err = listenDatagrams(resolve)
+	}
+	logs.Debug.Printf("%s · udp%s", who, failure(err))
 	if err != nil {
 		return
 	}

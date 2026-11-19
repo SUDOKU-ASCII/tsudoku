@@ -8,6 +8,7 @@ Every field of a configuration, and how each part of tsudoku behaves.
 - [Keys](#keys)
 - [Fields](#fields)
 - [Fallback](#fallback)
+- [Outbound](#outbound)
 - [httpht](#httpht)
 - [Routing](#routing)
 - [DNS](#dns)
@@ -54,6 +55,7 @@ step.
 | `udp` | `on` | `on`: serve native UDP on the same port; `off`: TCP only |
 | `httpht.enable` | `false` | serve httpht on the same port |
 | `reverse` | | TCP address of the reverse port, such as `:8080`; see Reverse proxy |
+| `outbound` | `direct` | how targets are reached: `direct`, or `socks5://[user:pass@]host:port`; see Outbound |
 | `api` | | the users API; see API |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
@@ -136,6 +138,7 @@ on the reverse port; bob is blocked.
   "udp": "on",
   "httpht": {"enable": true},
   "reverse": ":8080",
+  "outbound": "direct",
   "api": {"listen": "127.0.0.1:9091", "secret": "a-long-random-string"},
   "padding-rate": 0.1,
   "log": "info"
@@ -204,6 +207,52 @@ client ──► A ──fallback──► B ──► internet
 - httpht passes if both A and B have it on: A hands the requests that are
   not its own to B.
 - A probe of A ends at B's fallback.
+
+## Outbound
+
+By default the server connects to targets itself. With `outbound` set to
+a SOCKS5 server, every user's TCP connections and UDP associations go
+through it instead, such as a sing-box `socks` inbound on the same
+machine that sends AI and streaming services out one way and the rest
+another:
+
+```json
+"outbound": "socks5://127.0.0.1:1080"
+```
+
+- Names are passed on as names, not resolved, so the SOCKS5 server's
+  domain rules match them directly.
+- UDP goes through it too, by UDP ASSOCIATE, so QUIC and HTTP/3 leave
+  the same way as TCP. The SOCKS5 server must support UDP.
+- A username and password in the URL are sent as RFC 1929 asks.
+- If the SOCKS5 server cannot be reached or refuses, the connection
+  fails; nothing goes out directly instead.
+- The fallback and the reverse port do not use it.
+
+A sing-box configuration for it, which sends OpenAI and Netflix through
+another proxy and everything else direct:
+
+```json
+{
+  "inbounds": [
+    {"type": "socks", "listen": "127.0.0.1", "listen_port": 1080}
+  ],
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "socks", "tag": "unlock", "server": "198.51.100.9", "server_port": 1080}
+  ],
+  "route": {
+    "rule_set": [
+      {"tag": "geosite-openai", "type": "remote", "format": "binary", "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs"},
+      {"tag": "geosite-netflix", "type": "remote", "format": "binary", "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-netflix.srs"}
+    ],
+    "rules": [
+      {"rule_set": ["geosite-openai", "geosite-netflix"], "outbound": "unlock"}
+    ],
+    "final": "direct"
+  }
+}
+```
 
 ## httpht
 

@@ -168,10 +168,9 @@ func (s *Server) serveQUIC(qc *quic.Conn, st *quic.Stream, u *users.User, who st
 		}
 		s.connect(&streamConn{Stream: st, conn: qc, user: u}, a, who)
 	case mux.KindDatagram:
-		logs.Debug.Printf("%s · udp", who)
 		d := newStreamDatagrams(st, nil)
 		d.user = u
-		ServeDatagrams(d)
+		s.serveDatagrams(d, who)
 	default: // a kind from a later version
 		abort(st)
 	}

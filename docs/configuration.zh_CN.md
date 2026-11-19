@@ -8,6 +8,7 @@
 - [密钥](#密钥)
 - [字段](#字段)
 - [Fallback](#fallback)
+- [出站](#出站)
 - [httpht](#httpht)
 - [分流](#分流)
 - [DNS](#dns)
@@ -47,6 +48,7 @@
 | `udp` | `on` | `on`：在同一端口提供原生 UDP；`off`：只有 TCP |
 | `httpht.enable` | `false` | 在同一端口提供 httpht |
 | `reverse` | | 反代端口的 TCP 地址，如 `:8080`；见反向代理 |
+| `outbound` | `direct` | 如何连接目标：`direct`，或 `socks5://[user:pass@]host:port`；见出站 |
 | `api` | | 用户 API；见 API |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]` |
 | `log` | `info` | `error`、`warn`、`info` 或 `debug` |
@@ -126,6 +128,7 @@
   "udp": "on",
   "httpht": {"enable": true},
   "reverse": ":8080",
+  "outbound": "direct",
   "api": {"listen": "127.0.0.1:9091", "secret": "a-long-random-string"},
   "padding-rate": 0.1,
   "log": "info"
@@ -189,6 +192,47 @@ HTTP 请求逐个交给 fallback，如同反向代理。
   时全部不通。为 `off` 时 UDP 经 TCP 会话承载。
 - A 与 B 都开启 httpht 时，httpht 也能通过：A 把不属于自己的请求交给 B。
 - 对 A 的探测，最终看到的是 B 的 fallback。
+
+## 出站
+
+默认由服务端自己连接目标。`outbound` 设为一个 SOCKS5 服务端后，所有用户的
+TCP 连接与 UDP 关联都改经它出去，例如同一台机器上 sing-box 的 `socks`
+入站，由它把 AI、流媒体分到一个出口，其余分到另一个：
+
+```json
+"outbound": "socks5://127.0.0.1:1080"
+```
+
+- 域名原样交给它，不在本地解析，SOCKS5 服务端的域名规则可直接匹配。
+- UDP 也经它出去（UDP ASSOCIATE），QUIC 与 HTTP/3 和 TCP 走同一出口。
+  SOCKS5 服务端需支持 UDP。
+- URL 中的用户名和密码按 RFC 1929 发送。
+- SOCKS5 服务端连不上或拒绝时，连接失败，不会改为直连。
+- fallback 与反代端口不经过它。
+
+对应的 sing-box 配置，OpenAI 与 Netflix 经另一个代理出去，其余直连：
+
+```json
+{
+  "inbounds": [
+    {"type": "socks", "listen": "127.0.0.1", "listen_port": 1080}
+  ],
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "socks", "tag": "unlock", "server": "198.51.100.9", "server_port": 1080}
+  ],
+  "route": {
+    "rule_set": [
+      {"tag": "geosite-openai", "type": "remote", "format": "binary", "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs"},
+      {"tag": "geosite-netflix", "type": "remote", "format": "binary", "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-netflix.srs"}
+    ],
+    "rules": [
+      {"rule_set": ["geosite-openai", "geosite-netflix"], "outbound": "unlock"}
+    ],
+    "final": "direct"
+  }
+}
+```
 
 ## httpht
 
