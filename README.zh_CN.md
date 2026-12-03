@@ -2,47 +2,27 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="docs/getting-started.zh_CN.md">入门</a> · <a href="docs/configuration.zh_CN.md">配置</a> · <a href="docs/protocol.zh_CN.md">协议规范</a></p>
 
-tsudoku 是一个流量即数独谜题的代理：线上每个字节都是 4×4 数独的提示，
-握手阶段是 ASCII，之后是紧凑符号，并在随机位置插入填充。握手经过认证、
-防重放、前向安全，且 0-RTT。服务端无法验证的连接一律不作回应，而是交给
-你指定的 fallback 服务。一个端口同时承载 TCP、原生 UDP（数独数据报内的
-QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
+tsudoku 是一个流量即数独谜题的代理：线上每个字节都是 4×4 数独的提示，握手阶段沿用v1 4提示方案使外观形如 ASCII，之后是5提示的数独，并可在随机位置插入填充。握手阶段有认证、防重放、前向安全，且 0-RTT。服务端无法验证的连接均交由用户指定的 fallback 服务。同端口可同时承载 TCP、原生 UDP（数独数据报内的QUIC）和 httpht（以 HTTP 请求承载会话，可过 CDN）。
 
-名字里的 tsu 取自ツー（tsū），即日语对英语 two 的读法：tsudoku 是 sudoku 的
-第二版。
+名字里的 tsu 取自ツー（tsū），即日语对英语 two 的读法：tsudoku 是 sudoku 的第二版。
 
-安装与搭建服务端、客户端见[入门](docs/getting-started.zh_CN.md)，其中也有
-API 的说明。配置的全部字段及各部分如何运作见[配置](docs/configuration.zh_CN.md)。协议规范见 [docs/protocol.zh_CN.md](docs/protocol.zh_CN.md)（[英文原版](docs/protocol.md)）。
+安装与搭建服务端、客户端见[入门](docs/getting-started.zh_CN.md)，其中也有API的说明。配置的全部字段及各部分如何运作见[配置](docs/configuration.zh_CN.md)。协议规范见 [docs/protocol.zh_CN.md](docs/protocol.zh_CN.md)（[英文原版](docs/protocol.md)）。
 
 ## 特点
 
-- 线上的每个字节都是 4×4 数独的提示：握手阶段为可打印 ASCII，之后为
-  10 bit 符号。填充插在随机位置；没有任何字段（包括长度）取固定值。
-- 握手采用仿 Noise 的 X25519：双向认证、前向安全、防重放（2 分钟时间窗
-  加重放缓存）、0-RTT，首个请求随握手一并发送。字段与长度均经过掩码。
-- 服务端不回应无法验证的连接，也不回应等待服务端先发送的连接，而是将其
-  转发给配置的 fallback 服务。fallback 可以是另一台 tsudoku 服务端，其
-  客户端由此被转发过去，无需它们的密钥。
-- 服务端直连目标，或经一个 SOCKS5 服务端连接，TCP 与 UDP 皆可，域名不在
-  本地解析，便于交给 sing-box 等继续分流。
-- 一个端口同时提供 TCP；原生 UDP，即数独数据报中的 QUIC 流，使用 BBR
-  拥塞控制，承载 UDP，客户端选择时也承载 TCP；以及 httpht，以 HTTP 请求
-  承载会话，可经过 CDN。
-- 码表按会话、按方向生成。上下行从不使用同一模板，模板每 16384 个符号
-  更换一次。
-- tsumux 在一个会话上复用多条流。空闲的会话不发送任何数据。
-- 每个用户一个凭据，可设带宽上限和每月流量配额。服务端只保存凭据，凭据
-  不能用于冒充用户。
-- 客户端支持 `pac`、`global`、`direct` 三种分流模式，默认使用中国大陆
-  列表，直连流量经 DNS over HTTPS 解析。
-- 客户端可以把所在网络的服务，HTTP、SSH 与 Minecraft，暴露在服务端的一个
-  端口上，家里无需开放端口。HTTP 服务按路径区分，不认识路径的服务，如
-  OpenWrt 的 LuCI，挂载在一个路径下。
-- 客户端配置即链接。Docker 镜像运行服务端，并打印其用户的链接。
-- 客户端提供 mihomo 的 API，其面板（zashboard、metacubexd、Yacd-meta）可
-  查看并控制它；服务端提供用户用量与速度的只读 API。
-- 纯 Go 实现，单一可执行文件。依赖：sagernet/quic-go、sing-quic 的 BBR
-  与 x/net。
+- 线上的每个字节都是 4×4 数独的提示：握手阶段形如可打印 ASCII，之后为5提示的数独。填充在任意随机位置。
+- 握手采用类 Noise 的 X25519：双向认证、前向安全、防重放（2分钟窗口内重放缓存）、0-RTT，首个请求随握手一并发送。字段与长度均经过数独掩码。
+- 服务端对于无法验证的连接，将其转发给 fallback 服务，可以回落给任意后端，也可以使之黑洞。同时fallback对象可以是另一台 tsudoku 服务端，其客户端由此被转发过去，实现链式代理。
+- 服务端直连目标，或经一个 SOCKS5 出站连接其他工具，TCP 与 UDP 皆可，域名可交由 sing-box 等继续分流。
+- 一个端口同时提供 TCP、原生 UDP 入站，使用 QUIC 流 BBR 拥塞控制承载 UDP，客户端强制UDP传输时也承载 TCP、以及 httpht，以 HTTP3（QUIC） 请求承载会话，可经过 CDN。
+- 码表按会话、按方向生成。上下行不使用同一模板，模板每 16384 个符号更换一次。
+- tsumux 在一个会话上复用多条流。空闲的会话不发送数据。
+- 每个用户一个凭据，可设带宽上限和每月流量配额。服务端只保存凭据、不含用户私钥。
+- 客户端支持 `pac`、`global`、`direct` 三种分流模式，默认使用中国大陆列表（也可自定义二元分流规则），直连流量经 DNS over HTTPS 解析。
+- 客户端可以把所在网络的服务，HTTP、SSH 与 Minecraft，暴露在服务端的一个端口上，家里无需开放端口。HTTP 服务按路径区分，不认识路径的服务，如 OpenWrt 的 LuCI，挂载在一个路径下。
+- 客户端配置可用短链接。Docker 镜像运行服务端，并打印其用户的链接。
+- 客户端提供类 mihomo 的 API，支持面板（zashboard、metacubexd、Yacd-meta）可查看并控制它；服务端提供用户用量与速度的只读 API。
+- 纯 Go 实现，单一可执行文件。依赖：sagernet/quic-go、sing-quic 的 BBR 与 x/net。
 
 ## 原理
 
@@ -94,7 +74,7 @@ $\pi_T(\mathcal G)$ 有 288 个值，其中 256 个属于 $\pi_T \circ \sigma$ �
 抽取，以填充率 $r$ 插在随机位置，数据约占线上比特的 $0.8/(1+r)$。
 
 **码表随密钥、方向与时间变化。** 每个会话的上下行各有一个 $\sigma$。符号每
-16384 个为一个纪元，每个纪元从密钥流抽取一对模板 $(t_\uparrow, t_\downarrow)$，
+16384 个为一个epoch，每个epoch从密钥流抽取一对模板 $(t_\uparrow, t_\downarrow)$，
 $t_\uparrow \ne t_\downarrow$，共 $32 \cdot 31 = 992$ 种。数据报中，首个符号是发送方
 随机选取的选择符 $s \in \lbrace 0, \dots, 255 \rbrace$，其余符号使用模板 $\mathrm{sel}[s]$，
 因此每个数据报都能独立解码。

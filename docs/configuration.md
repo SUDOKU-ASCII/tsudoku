@@ -3,7 +3,7 @@
 <p align="center"><a href="configuration.zh_CN.md">中文</a> · <a href="../README.md">README</a> · <a href="getting-started.md">Getting started</a> · <a href="protocol.md">Protocol</a></p>
 
 Every field of a configuration, and how each part of tsudoku behaves.
-[Getting started](getting-started.md) builds configurations step by step.
+[Getting started](getting-started.md) builds configurations from scratch.
 
 - [Keys](#keys)
 - [Fields](#fields)
@@ -25,22 +25,21 @@ its credential in the server's `users`. The two ends authenticate each
 other with public keys only, so no secret is shared:
 
 - A client knows the server's public key. Only the holder of the server's
-  private key can read its hello and answer it, so a client never talks
-  to an impostor. The server's private key stays in `server.json`; if it
-  leaks, make a new one and give clients the new `server-key`.
+  private key can answer a hello, so a client never communicates with an
+  illegitimate party. The server's private key is only in `server.json`;
+  if it leaks, generate a new one and give clients the new `server-key`.
 - The server knows each user's credential: the user's public key and UID
   (the first 8 bytes of SHA-256 of the private key). The UID, masked in the
-  hello, tells the server whose key to check, and only that user's private
-  key passes. A credential cannot be used to connect, so `server.json`
-  holds nothing that lets anyone act as a user.
-- A user's private key stays with that user. If it leaks, block the user
-  or replace its credential; no other user is affected.
+  hello, tells the server whose key to check for authentication, and only
+  that user's private key passes.
+- A user's private key stays only on the user's side. If it leaks, block
+  the user or replace its credential; no other user is affected.
 
 ## Fields
 
 `tsudoku -c FILE` runs a server or a client, by the file: one with
-`server-key` is a client's. Every field is listed below, and shown in
-the complete examples at the end of this section;
+`server-key` is a client configuration. Every field is listed below, and
+shown in the complete examples at the end of this section;
 [getting started](getting-started.md) builds smaller ones step by
 step.
 
@@ -51,13 +50,13 @@ step.
 | `listen` | | TCP and UDP address |
 | `private-key` | | server private key |
 | `users` | | users, see Users |
-| `fallback` | required | where connections that fail the handshake go; see Fallback |
-| `udp` | `on` | `on`: serve native UDP on the same port; `off`: TCP only |
+| `fallback` | required | the fallback of connections that fail the handshake; see Fallback |
+| `udp` | `on` | `on`: serve a native UDP listener on the same port; `off`: TCP only |
 | `httpht.enable` | `false` | serve httpht on the same port |
-| `reverse` | | TCP address of the reverse port, such as `:8080`; see Reverse proxy |
+| `reverse` | | the TCP address to listen on for the reverse port, such as `:8080`; see Reverse proxy |
 | `outbound` | `direct` | how targets are reached: `direct`, or `socks5://[user:pass@]host:port`; see Outbound |
 | `api` | | the users API; see API |
-| `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
+| `padding-rate` | `0` | padding per data unit, in `[0, 1]`, at most 0.2 recommended |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
 
 ### Users
@@ -66,8 +65,8 @@ step.
 |---|---|---|
 | `key` | | the user's credential |
 | `alias` | the UID in hex | the user's name in logs |
-| `bandwidth` | unlimited | `[down, up]` in Mbit/s of payload; `0`: unlimited |
-| `data` | unlimited | GB (10⁹ bytes) on the wire a month, both ways |
+| `bandwidth` | unlimited | `[down, up]` in Mbit/s of actual payload; `0`: unlimited |
+| `data` | unlimited | GB (10⁹ bytes) on the wire a month, counted both ways |
 | `blocked` | `false` | refuse the user |
 | `expose` | none | names the user may expose on the reverse port; `"*"`: any |
 
@@ -75,20 +74,20 @@ All of a user's sessions, TCP, httpht and native UDP, share their
 bandwidth and data. The handshake of a blocked user, or of one whose data
 is used up, goes to the fallback, as an unknown user's does, and once the
 data is used up the user's sessions end. Data quotas are by calendar
-month, in the server's local time. The usage is kept next to the
-configuration, `server.json` in `server.usage.json`, by user key, so a new
-alias keeps it and a new key starts afresh; it is saved every minute and
-on exit. Users are read on start.
+month, in the server's local time. The usage is kept at the same path as
+the configuration file, `server.json` in `server.usage.json`, by user key,
+so a new alias keeps it and a new key starts afresh; it is saved every
+minute and on exit.
 
 ### Client
 
 | field | default | |
 |---|---|---|
 | `server` | | server `host:port`, or the address to dial for `httpht.host` |
-| `server-key` | | server public key; makes the configuration a client's |
+| `server-key` | | server public key; its presence marks a client configuration |
 | `private-key` | | user private key |
-| `listen` | `127.0.0.1:1080`; none with `expose` | SOCKS5 (TCP and UDP) and HTTP proxy, one port |
-| `udp` | `on` | `on`: UDP over native UDP; `off`: over the TCP session; `force`: TCP too over native UDP, without falling back; with httpht, HTTP/3 |
+| `listen` | `127.0.0.1:1080`; none with `expose` | SOCKS5 (TCP and UDP) and HTTP proxy mixed in on one port |
+| `udp` | `on` | `on`: UDP over UDP, TCP over TCP; `off`: everything over the TCP session; `force`: TCP too over native UDP; with httpht, HTTP/3 |
 | `httpht.enable` | `false` | connect over httpht |
 | `httpht.host` | `http://server` | httpht URL prefix; see httpht |
 | `conns` | `2` | sessions in the pool |
@@ -97,7 +96,7 @@ on exit. Users are read on start.
 | `dns` | see DNS | DNS over HTTPS servers |
 | `expose` | | services to expose, `{"name": "host:port"}`, or a URL to mount; see Reverse proxy |
 | `api` | | the dashboard API; see API |
-| `padding-rate` | `0` | padding per data unit, in `[0, 1]` |
+| `padding-rate` | `0` | padding per data unit, in `[0, 1]`, at most 0.2 recommended |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
 
 ### API
@@ -107,8 +106,6 @@ on exit. Users are read on start.
 | `api.listen` | none | TCP address of the API, such as `127.0.0.1:9090` |
 | `api.secret` | none | the bearer token every request then carries; see APIs |
 | `api.ui` | none | client only: a dashboard's directory, served at `/ui/` |
-
-`api` is not part of a link.
 
 ### Complete examples
 
@@ -173,17 +170,15 @@ three services of its network; `httpht.host` is used only with
 }
 ```
 
-The keys are examples: make your own with `tsudoku keygen`, and a long
-random `api.secret`.
+The keys in the examples are **for demonstration only**: make your own
+with `tsudoku keygen`, and a long random `api.secret`.
 
 ## Fallback
 
 Every connection that fails the handshake (a scanner, a replay, a
 browser) is relayed raw to the fallback, together with the bytes it has
 sent. A probe therefore only ever sees the fallback: its certificate, its
-pages, its banner, its timing. There is no silent mode: a server that went
-quiet, or answered in its own way, would look the same as every other
-tsudoku server.
+pages, its banner, its timing, its fingerprint.
 
 The fallback is `host:port` or an `http://` or `https://` URL (the same as
 `host:80` or `host:443`). A probe that sends nothing, waiting for the
@@ -191,9 +186,8 @@ server to speak first, is handed over after 1 s, so it hears the
 fallback's greeting. With httpht on, HTTP requests that are not httpht's
 are passed to the fallback one by one, as by a reverse proxy.
 
-A server whose fallback is another tsudoku server relays that server's
-clients to it, since their handshakes are ones it cannot verify. It needs
-none of their keys and reads none of their traffic:
+A server whose fallback is another tsudoku server implements proxy
+chaining:
 
 ```
 client ──► A ──fallback──► B ──► internet
@@ -261,9 +255,8 @@ name and the `Host` header, and its path is a prefix of your choice.
 `server`, if given, is the address actually dialed, such as a preferred
 IP address of a CDN; otherwise it is the URL's host. Over httpht, UDP
 goes over the session as well, and `udp` only chooses the HTTP version:
-`force` takes HTTP/3, with a QUIC handshake shaped like Chrome's, and
-needs an `https` URL; otherwise HTTP/1.1 or HTTP/2. A CDN in between must
-stream responses rather than buffer them.
+`force` takes HTTP/3, and needs an `https` URL; otherwise HTTP/1.1 or
+HTTP/2.
 
 ## Routing
 
@@ -331,8 +324,8 @@ They are fetched directly and, failing that, through the server. Lists on
 `cdn.jsdelivr.net` are fetched from mirrors that also answer well from
 mainland China (testingcf, gcore, jsdmirror, …), raced, and from
 `raw.githubusercontent.com` for those on GitHub. The cache, in
-`tsudoku/rules` under the user cache directory, keeps up to 32 MiB, the
-least recently used lists going first.
+`tsudoku/rules` under the user cache directory, keeps up to 32 MiB; the
+least recently used are cleaned up.
 
 ## DNS
 
@@ -397,7 +390,7 @@ another protocol is closed.
 - SSH and Minecraft name no service, so a server has one `ssh` and one
   `minecraft`.
 - Minecraft is the Java edition, over TCP. Bedrock, over UDP, is not
-  supported.
+  supported yet.
 - The home client needs no `listen`: with `expose` and no `listen` it is
   not a proxy. Give it a `listen` to have both.
 - The home client keeps a session for its names over TCP, or httpht if
@@ -446,7 +439,7 @@ Its limits:
 
 ## Links
 
-A client configuration is also a link:
+A client configuration can also be a short link:
 
 ```
 tsudoku://SERVER-KEY:PRIVATE-KEY@203.0.113.7:443?mode=global&udp=off#name

@@ -6,9 +6,10 @@ This document is normative. The key words MUST, SHOULD and MAY are used as
 in RFC 2119. Sections marked *informative* describe the reference
 implementation where it makes choices that a peer never needs to reproduce.
 
-Contents: Overview · Notation · Sudoku · Stream · ASCII codec · Packed codec ·
-Datagram codec · Padding · Keys · Handshake · Session · tsumux · Proxy ·
-Reverse proxy · UDP · httpht · Versioning · Test vectors.
+Contents: Overview · Notation · Sudoku · Stream · ASCII codec ·
+5-hint sudoku codec · Datagram codec · Padding · Keys · Handshake ·
+Session · tsumux · Proxy · Reverse proxy · UDP · httpht · Versioning ·
+Test vectors.
 
 ## Overview
 
@@ -119,9 +120,9 @@ other input byte is an error. Every byte on the wire is printable ASCII or
 | `0x0A` (`'\n'`), `0x7F` | hint `0x7F`: value 3 at cell 15 |
 | any other | error |
 
-## Packed codec
+## 5-hint sudoku codec
 
-The packed codec carries each direction of a TCP session after the
+The 5-hint sudoku codec carries each direction of a TCP session after the
 handshake. Its tables come from two streams (see Handshake for the keys):
 
 - the mapping stream: the direction's session key (`c2s` up, `s2c` down)
@@ -168,18 +169,18 @@ SHOULD draw padding symbols uniformly from the 768.
 
 The datagram codec carries native UDP. Every datagram decodes on its own,
 whatever was lost or reordered before it. Its streams are those of the
-packed codec with `"datagram"` in place of `"packed"` in the labels.
+5-hint sudoku codec with `"datagram"` in place of `"packed"` in the labels.
 
 Table derivation:
 
-1. Mapping stream: `grid = Perm(288)`, as in the packed codec.
-2. Template stream, pairs drawn as in the packed codec: first the base
+1. Mapping stream: `grid = Perm(288)`, as in the 5-hint sudoku codec.
+2. Template stream, pairs drawn as in the 5-hint sudoku codec: first the base
    template, then for `s = 0..255` the template `sel[s]`.
 
 A datagram is one or more whole groups. Its first symbol is the selector:
 the symbol of byte `s` under the base template, with `s` chosen uniformly
 at random by the sender. Every later symbol is data or padding under
-template `sel[s]`, with symbols defined as in the packed codec.
+template `sel[s]`, with symbols defined as in the 5-hint sudoku codec.
 
 | Symbol | Template | Content |
 |---|---|---|
@@ -197,8 +198,8 @@ The datagram's plaintext is its data bytes in order.
 
 `padding-rate` `r ∈ [0, 1]` is a local setting; peers need not agree on it.
 An encoder SHOULD emit on average `r` padding units per data unit, placed at
-random. A unit is a hint for ASCII and a symbol for the packed and datagram
-codecs. Padding forced by group alignment counts towards `r`.
+random. A unit is a hint for ASCII and a symbol for the 5-hint sudoku and
+datagram codecs. Padding forced by group alignment counts towards `r`.
 
 *Informative.* The reference padder places pad `m` at a uniformly random
 point of its own window `(m/r, (m+1)/r]` of data units. Placement is thus
@@ -210,7 +211,7 @@ OS; it only selects among choices the peer never needs to reproduce.
 |---|---|---|---|
 | hellos, ASCII codec | a byte `0x20..0x3F` | `r` per hint | random, before any hint |
 | hellos, extensions | a padding record | random length; the reference: 0..255 bytes on TCP, at most `min(255, ⌊1400 / (4(1+r))⌋ − 70)` on UDP | in the masked body, under the tag |
-| packed codec (TCP, httpht) | a padding symbol | `r` per data symbol, plus the fill of each write's last group | random |
+| 5-hint sudoku codec (TCP, httpht) | a padding symbol | `r` per data symbol, plus the fill of each write's last group | random |
 | datagram codec (native UDP) | a padding symbol | `r` per data symbol, plus the fill of the last group | random |
 | httpht paths | token padding | 0..15 bytes, random | end of the token |
 

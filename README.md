@@ -3,12 +3,13 @@
 <p align="center"><a href="README.zh_CN.md">中文</a> · <a href="docs/getting-started.md">Getting started</a> · <a href="docs/configuration.md">Configuration</a> · <a href="docs/protocol.md">Protocol</a></p>
 
 tsudoku is a proxy whose traffic is sudoku puzzles: every byte on the wire
-is a hint of a 4×4 sudoku, ASCII during the handshake and packed symbols
-after it, with padding at random places. The handshake is authenticated,
-replay-protected, forward secret and 0-RTT. A server that cannot verify a
-connection never answers it: the connection goes to a fallback service of
-your choice. One port serves TCP, native UDP (QUIC inside sudoku
-datagrams) and httpht (sessions over HTTP requests, for CDNs).
+is a hint of a 4×4 sudoku, the handshake keeping the v1 4-hint scheme so
+that it looks like ASCII, and 5-hint sudoku after it, with padding at
+random places. The handshake is authenticated, replay-protected, forward
+secret and 0-RTT. A connection the server cannot verify goes to the
+fallback service you specify. One port serves TCP, native UDP (QUIC
+inside sudoku datagrams) and httpht (sessions over HTTP requests, for
+CDNs).
 
 The tsu is ツー (tsū), English "two" as Japanese says it: tsudoku is
 sudoku, version two.
@@ -21,40 +22,42 @@ Every field of a configuration, and how each part behaves, is in
 
 ## Features
 
-- Every byte on the wire is a hint of a 4×4 sudoku: printable ASCII during
-  the handshake, 10-bit symbols after it. Padding is inserted at random
-  positions; no field, length included, has a fixed value.
+- Every byte on the wire is a hint of a 4×4 sudoku: it looks like
+  printable ASCII during the handshake, and 5-hint sudoku after it.
+  Padding is inserted at random positions.
 - The handshake is X25519 in the manner of Noise: mutually authenticated,
-  forward secret, replay-protected (a 2-minute window and a replay cache)
-  and 0-RTT, the first request being sent with the hello. Fields and
-  lengths are masked.
-- The server does not answer a connection it cannot verify, nor one that
-  waits for the server to send first; it relays it to a configured fallback
-  service. A fallback can be another tsudoku server, whose clients are
-  then relayed to it without their keys.
-- The server reaches targets directly or through a SOCKS5 server, TCP and
-  UDP, names unresolved, so that sing-box, say, routes them on.
-- One port serves TCP; native UDP, as QUIC streams inside sudoku
-  datagrams, with BBR congestion control, which carries UDP and, if the
-  client chooses, TCP; and httpht, which carries sessions in HTTP requests
-  and can pass through a CDN.
+  forward secret, replay-protected (a replay cache within a 2-minute
+  window) and 0-RTT, the first request being sent with the hello. Fields
+  and lengths are masked by sudoku.
+- The server relays a connection it cannot verify to the fallback service,
+  which can be any backend or a blackhole. The fallback can also be another
+  tsudoku server, whose clients are then relayed to it, achieving proxy
+  chaining.
+- The server reaches targets directly or through a SOCKS5 outbound to
+  other tools, TCP and UDP, leaving names to be routed on by sing-box,
+  say.
+- One port serves TCP; native UDP inbound, using QUIC streams with BBR
+  congestion control to carry UDP, and TCP as well when the client forces
+  UDP transport; and httpht, carrying sessions in HTTP/3 (QUIC) requests,
+  which can pass through a CDN.
 - Tables are derived per session and per direction. The two directions
   never use the same template, and the template changes every 16384
   symbols.
 - tsumux multiplexes streams over one session. An idle session sends
   nothing.
 - Users have one credential each, with an optional bandwidth limit and
-  monthly data quota. The server stores only credentials, which cannot be
-  used to act as a user.
+  monthly data quota. The server stores only credentials, no user private
+  keys.
 - The client routes in `pac`, `global` or `direct` mode, with the China
-  lists by default and DNS over HTTPS for direct traffic.
+  lists by default (custom two-way routing rules are also possible), and
+  DNS over HTTPS for direct traffic.
 - A client can expose services of its own network, HTTP, SSH and
   Minecraft, on one port of the server, without a port opened at home.
   HTTP services are told apart by path, and one that knows nothing of a
   path, such as OpenWrt's LuCI, is mounted under one.
-- Client configurations are links. A Docker image runs a server and
-  prints its users' links.
-- The client serves mihomo's API, so its dashboards (zashboard,
+- A client configuration can be a short link. A Docker image runs a
+  server and prints its users' links.
+- The client serves a mihomo-like API, so its dashboards (zashboard,
   metacubexd, Yacd-meta) show and control it; the server serves a
   read-only API of its users' usage and speed.
 - Pure Go, a single binary. Dependencies: sagernet/quic-go, BBR from

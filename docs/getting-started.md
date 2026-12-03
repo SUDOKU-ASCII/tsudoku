@@ -150,13 +150,9 @@ The fallback is what anyone who is not a user sees on the port:
 | `127.0.0.1:22` | port forwarding: SSH |
 | `203.0.113.8:443` | a chain: the next proxy, which answers probes itself |
 
-A website you run yourself, on the same machine, is the most consistent
-choice: its address, certificate and pages agree.
-
 ## Chaining servers
 
-A server whose fallback is another tsudoku server relays that server's
-clients to it, without their keys:
+A server whose fallback is another tsudoku server:
 
 ```
 client ──► A (203.0.113.7) ──fallback──► B (203.0.113.8) ──► internet

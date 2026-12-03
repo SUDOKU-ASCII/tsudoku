@@ -20,9 +20,7 @@
 
 ## 安装
 
-每个 [release](https://github.com/SUDOKU-ASCII/tsudoku/releases) 都附有
-Linux、macOS、Windows、OpenBSD 的 amd64 与 arm64 可执行文件，以及 Android 的
-arm64 可执行文件。在 Linux 服务器上：
+每个 [release](https://github.com/SUDOKU-ASCII/tsudoku/releases) 都附有 Linux、macOS、Windows、OpenBSD 的 amd64 与 arm64 可执行文件，以及 Android 的 arm64 可执行文件。在 Linux 服务器上：
 
 ```sh
 curl -LO https://github.com/SUDOKU-ASCII/tsudoku/releases/latest/download/tsudoku-linux-amd64
@@ -41,8 +39,7 @@ make test
 
 ## 密钥
 
-`tsudoku keygen` 打印一对新密钥，以及其私钥对应的凭据。服务端运行一次，
-每个用户各运行一次：
+`tsudoku keygen` 打印一对新密钥，以及其私钥对应的凭据。服务端运行一次，每个用户各运行一次：
 
 ```
 private-key: …
@@ -108,8 +105,7 @@ export https_proxy=http://127.0.0.1:1080 http_proxy=http://127.0.0.1:1080
 curl -x socks5h://127.0.0.1:1080 https://www.example.com
 ```
 
-客户端默认 `pac` 模式：中国大陆直连，其余走服务端。`"mode": "global"`
-则全部走服务端；其他地区的规则见[配置](configuration.zh_CN.md#分流)。
+客户端默认 `pac` 模式：中国大陆直连，其余走服务端。`"mode": "global"` 则全部走服务端；其他地区的规则见[配置](configuration.zh_CN.md#分流)。
 
 客户端配置也可以链接的形式发出。链接含有私钥，须私下发送：
 
@@ -128,8 +124,7 @@ tsudoku -link 'tsudoku://…'       # 运行链接对应的客户端
 3. 给用户一份客户端配置，或其链接（`tsudoku link -c carol.json`）。
 4. 重启服务端；用户在启动时读取。
 
-吊销用户就设 `"blocked": true` 或删除该项；换密钥就替换凭据。用量按凭据
-记录在 `server.json` 旁的 `server.usage.json` 中。
+吊销用户就设 `"blocked": true` 或删除该项；换密钥就替换凭据。用量按凭据记录在 `server.json` 旁的 `server.usage.json` 中。
 
 ## 选择 fallback
 
@@ -142,12 +137,10 @@ fallback 是非用户在这个端口上看到的东西：
 | `127.0.0.1:22` | 端口转发：SSH |
 | `203.0.113.8:443` | 链式：下一跳代理，由它自己回应探测 |
 
-同一台机器上你自己运行的网站最为一致：地址、证书与页面互相吻合。
 
 ## 链式代理
 
-服务端的 fallback 若是另一个 tsudoku 服务端，它就把那个服务端的客户端转发
-过去，无需它们的密钥：
+服务端的 fallback 若是另一个 tsudoku 服务端：
 
 ```
 客户端 ──► A（203.0.113.7）──fallback──► B（203.0.113.8）──► 互联网
@@ -180,8 +173,7 @@ B 的客户端连接 A，用 B 的公钥；原生 UDP 过不了 fallback，所�
 
 ## 经 CDN 使用 httpht
 
-服务端设 `"httpht": {"enable": true}`。把一个 CDN 域名（这里是
-`cdn.example.com`）回源到服务端的端口，并关闭响应缓冲。客户端：
+服务端设 `"httpht": {"enable": true}`。把一个 CDN 域名（这里是`cdn.example.com`）回源到服务端的端口，并关闭响应缓冲。客户端：
 
 ```json
 {
@@ -192,13 +184,11 @@ B 的客户端连接 A，用 B 的公钥；原生 UDP 过不了 fallback，所�
 }
 ```
 
-`server` 是实际拨号的 CDN 地址，例如优选 IP；不填则拨 `cdn.example.com`。
-`"udp": "force"` 走 HTTP/3。
+`server` 是实际拨号的 CDN 地址，例如优选 IP；不填则拨 `cdn.example.com`。`"udp": "force"` 走 HTTP/3。
 
 ## 暴露家里的网络
 
-家里的客户端可以把所在网络的服务暴露在服务端的一个端口上，即反代端口，
-家里无需开放端口：
+家里的客户端可以把所在网络的服务暴露在服务端的一个端口上，即反代端口，家里无需开放端口：
 
 ```
 浏览器、ssh、Minecraft ──► 203.0.113.7:8080 ══ tsudoku ══ 家里的客户端 ──► 192.168.1.1:80
@@ -242,17 +232,13 @@ B 的客户端连接 A，用 B 的公钥；原生 UDP 过不了 fallback，所�
 | `ssh -p 8080 user@203.0.113.7` | SSH 服务器 |
 | Minecraft，服务器地址 `203.0.113.7:8080` | Minecraft 服务器 |
 
-Navidrome 可以告诉它路径；LuCI 不能，所以写成 URL，由家里的客户端原样
-挂载在 `/luci` 下。
+Navidrome 可以告诉它路径；LuCI 不能，所以写成 URL，由家里的客户端原样挂载在 `/luci` 下。
 
-在服务端防火墙放行 8080/tcp。反代端口是明文 HTTP：不要在不可信的网络上
-经它向 HTTP 服务发送密码。名字如何匹配见[配置](configuration.zh_CN.md#反向代理)，
-挂载做不到的事见[挂载](configuration.zh_CN.md#挂载)。
+在服务端防火墙放行 8080/tcp。反代端口是明文 HTTP：不要在不可信的网络上经它向 HTTP 服务发送密码。名字如何匹配见[配置](configuration.zh_CN.md#反向代理)，挂载做不到的事见[挂载](configuration.zh_CN.md#挂载)。
 
 ## Docker
 
-镜像运行服务端。首次启动时由环境变量写出配置，此后每次启动都为每个用户打
-印一条链接：
+镜像运行服务端。首次启动时由环境变量写出配置，此后每次启动都为每个用户打印一条链接：
 
 ```sh
 docker build -t tsudoku .         # 或 make docker
@@ -280,11 +266,7 @@ docker logs tsudoku
 | `TSUDOKU_HTTPHT_HOST` | | 链接中的 `httpht.host`，如 CDN 的 URL |
 | `TZ` | UTC | 流量配额所用的时区 |
 
-`TSUDOKU_HOST` 以上的变量只在首次启动时读取：此后配置就是
-`/etc/tsudoku/server.json`，照常编辑，重启后生效；预先放好的则原样使用。
-`TSUDOKU_HOST` 与 `TSUDOKU_HTTPHT_HOST` 在每次打印链接时读取。未设
-`TSUDOKU_HOST` 时，向 api.ipify.org、ifconfig.me 或 icanhazip.com 查询公
-网 IPv4 地址。
+`TSUDOKU_HOST` 以上的变量只在首次启动时读取：此后配置就是`/etc/tsudoku/server.json`，照常编辑，重启后生效；预先放好的则原样使用。`TSUDOKU_HOST` 与 `TSUDOKU_HTTPHT_HOST` 在每次打印链接时读取。未设`TSUDOKU_HOST` 时，向 api.ipify.org、ifconfig.me 或 icanhazip.com 查询公网 IPv4 地址。
 
 ```sh
 docker exec tsudoku tsudoku-link            # 所有用户的链接
@@ -295,23 +277,17 @@ docker exec tsudoku tsudoku-user list
 docker restart tsudoku                      # 增删的用户生效
 ```
 
-服务端只需要用户的凭据，链接却需要用户的私钥：镜像把它们存在
-`/etc/tsudoku/clients/ALIAS.json`，仅 root 可读。链接发出后删掉该用户的文
-件，用户不受影响，只是不能再打印其链接。链接的端口、`udp` 与
-`padding-rate` 取自 `server.json`，其余客户端字段取自用户的文件，例如
-`"mode": "global"` 或 `"udp": "force"`。
+服务端只需要用户的凭据，链接却需要用户的私钥：镜像把它们存在`/etc/tsudoku/clients/ALIAS.json`，仅 root 可读。链接发出后删掉该用户的文件，用户不受影响，只是不能再打印其链接。链接的端口、`udp` 与`padding-rate` 取自 `server.json`，其余客户端字段取自用户的文件，例如 `"mode": "global"` 或 `"udp": "force"`。
 
-用 `--network host` 时服务端监听宿主机的端口。用 `-p` 时，TCP 与 UDP 映射
-同一端口：`-p 443:443/tcp -p 443:443/udp`。要开启用户 API，在
-`/etc/tsudoku/server.json` 中加上 `api` 并重启。
+用 `--network host` 时服务端监听宿主机的端口。用 `-p` 时，TCP 与 UDP 映射同一端口：`-p 443:443/tcp -p 443:443/udp`。要开启用户 API，在 `/etc/tsudoku/server.json` 中加上 `api` 并重启。
 
 ## 面板
 
 客户端提供 mihomo（Clash.Meta）的 API，因此为它做的面板可直接用于 tsudoku：
 [zashboard](https://github.com/Zephyruso/zashboard)、
 [metacubexd](https://github.com/MetaCubeX/metacubexd) 与
-[Yacd-meta](https://github.com/MetaCubeX/Yacd-meta)。它们显示连接、流量、
-规则与日志，可切换模式、选择全局模式的去向、测试延迟。
+[Yacd-meta](https://github.com/MetaCubeX/Yacd-meta)。
+它们显示连接、流量、规则与日志，可切换模式、选择全局模式的去向、测试延迟。
 
 在 `client.json` 中加上 `api`：
 
@@ -319,10 +295,8 @@ docker restart tsudoku                      # 增删的用户生效
 "api": {"listen": "127.0.0.1:9090", "secret": "一串足够长的随机字符", "ui": "/opt/zashboard"}
 ```
 
-`secret` 可选，但能使用 API 的人能看到客户端访问的每个网站，并能关闭其
-连接；不设 secret 时，这就是能访问到该地址的任何人，包括你浏览器里的网页。
-`openssl rand -hex 16` 可生成一个。`ui` 可选，是面板文件所在目录，在
-`/ui/` 提供：
+`secret` 可选，但能使用 API 的人能看到客户端访问的每个网站，并能关闭其连接；不设 secret 时，这就是能访问到该地址的任何人，包括你浏览器里的网页。
+`openssl rand -hex 16` 可生成一个。`ui` 可选，是面板文件所在目录，在`/ui/` 提供：
 
 ```sh
 curl -LO https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip
