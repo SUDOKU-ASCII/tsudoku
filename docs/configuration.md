@@ -97,7 +97,7 @@ minute and on exit.
 | `expose` | | services to expose, `{"name": "host:port"}`, or a URL to mount; see Reverse proxy |
 | `api` | | the dashboard API; see API |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]`, at most 0.2 recommended |
-| `low-entropy` | `false` | send the whole session, handshake included, in the low-entropy layout: bytes with about 3 bits set, at the same 1.25x after the handshake; needs a server of this version or later |
+| `low-entropy` | `false` | send the whole session, handshake included, in the low-entropy layout: bytes with about 3 bits set, at the same 1.25x after the handshake; the server takes either layout without configuration |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
 
 ### API
