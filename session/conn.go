@@ -8,7 +8,10 @@ import (
 )
 
 // writeChunk bounds how much plaintext one encode pass takes, and with it
-// the encode buffer of a connection.
+// the encode buffer of a connection. A write of one chunk at most is
+// blurred with random padding: such writes are the ones whose length shows
+// on the wire, while TCP cuts longer, bulk ones into segments anyway, so
+// they stay free of the cost.
 const writeChunk = 32 << 10
 
 // Conn is an established session: a net.Conn whose payload travels through
@@ -44,7 +47,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 	n := 0
 	for {
 		k := min(len(p)-n, writeChunk)
-		c.out = c.enc.Append(c.out, p[n:n+k])
+		if k == len(p) {
+			c.out = c.enc.AppendBlurred(c.out, p)
+		} else {
+			c.out = c.enc.Append(c.out, p[n:n+k])
+		}
 		if len(c.out) > 0 {
 			if _, err := c.Conn.Write(c.out); err != nil {
 				return n, err

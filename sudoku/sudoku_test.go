@@ -116,6 +116,38 @@ func TestPacked(t *testing.T) {
 	}
 }
 
+// TestBlurred checks that AppendBlurred round-trips, crossing chunks and
+// epochs, and that it spreads the wire length of a fixed write over the
+// whole tail range, 0 to 255 pads.
+func TestBlurred(t *testing.T) {
+	for _, l := range []Layout{Dense, LowEntropy} {
+		for _, rate := range []float64{0, 0.2} {
+			k := Keys{[]byte("up"), []byte("down")}
+			e, d := NewPackedEncoder(k, Down, l, rate), NewPackedDecoder(k, Down, l)
+			var wire, want []byte
+			lens := map[int]bool{}
+			for range 2000 { // some 3 epochs of tails alone
+				p := randBytes(15) // a tsumux ping
+				want = append(want, p...)
+				n := len(wire)
+				wire = e.AppendBlurred(wire, p)
+				lens[len(wire)-n] = true
+			}
+			if len(e.AppendBlurred(nil, nil)) != 0 {
+				t.Fatal("empty write padded")
+			}
+			got := make([]byte, len(wire))
+			n, err := d.Decode(got, wire)
+			if err != nil || !bytes.Equal(got[:n], want) {
+				t.Fatalf("layout %d rate %v: round trip mismatch", l, rate)
+			}
+			if len(lens) < 60 { // (15 + 0..255 + rate pads) / 4 groups
+				t.Fatalf("layout %d rate %v: %d distinct lengths", l, rate, len(lens))
+			}
+		}
+	}
+}
+
 func inAlphabet(p []byte) bool {
 	for _, b := range p {
 		if digit[b] == 0xFF {

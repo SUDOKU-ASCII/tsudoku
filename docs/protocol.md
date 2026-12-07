@@ -248,8 +248,18 @@ OS; it only selects among choices the peer never needs to reproduce.
 | hellos, ASCII codec | a byte `0x20..0x3F` | `r` per hint | random, before any hint |
 | hellos, extensions | a padding record | random length; the reference: 0..255 bytes on TCP, at most `min(255, ⌊1400 / (4(1+r))⌋ − 70)` on UDP | in the masked body, under the tag |
 | 5-hint sudoku codec (TCP, httpht) | a padding symbol | `r` per data symbol, plus the fill of each write's last group | random |
+| 5-hint sudoku codec, blur | a padding symbol | the reference: 0..255, uniform, per write of at most 32 KiB | after the write's data |
 | datagram codec (native UDP) | a padding symbol | `r` per data symbol, plus the fill of the last group | random |
 | httpht paths | token padding | 0..15 bytes, random | end of the token |
+
+*Informative.* The reference blurs the length of each short write: a
+write of at most 32 KiB, and so every write whose length shows as a packet
+length on the wire, ends with a uniformly random run of 0..255 padding symbols. Two
+writes of the same plaintext, such as pings, window updates or a TLS
+handshake inside a stream, thus take some 65 different lengths on the
+wire. Longer writes are bulk, cut into segments by TCP, and carry no blur,
+so throughput pays nothing for it. Peers need no support: decoders skip
+padding wherever it is.
 
 Nothing rounds lengths to fixed sizes or shapes timing. A native UDP
 datagram is about `1.25 (1 + r)` times as long as the QUIC packet in it,

@@ -202,11 +202,28 @@ func (e *PackedEncoder) rotate() {
 
 // Append encodes p after dst. The output always ends on a whole group, so
 // every call is self-contained on the wire.
-func (e *PackedEncoder) Append(dst, p []byte) []byte {
+func (e *PackedEncoder) Append(dst, p []byte) []byte { return e.append(dst, p, 0) }
+
+// AppendBlurred is Append followed by a run of 0 to 255 padding symbols,
+// uniformly at random: the length of a short write on the wire then says
+// little about its content, and lengths that repeat in the plaintext
+// (pings, window updates, a TLS handshake inside) no longer repeat on the
+// wire. An empty p adds nothing, not even padding.
+func (e *PackedEncoder) AppendBlurred(dst, p []byte) []byte {
+	if len(p) == 0 {
+		return dst
+	}
+	var x uint64
+	e.r, x = e.r.next()
+	return e.append(dst, p, int(x>>56))
+}
+
+// append encodes p after dst, then at least tail pads.
+func (e *PackedEncoder) append(dst, p []byte, tail int) []byte {
 	// Pads due in a call are at most rate x len(p) + 3 (credit carried in
 	// plus the -1 floor), and alignment adds at most 3; 8 spare bytes let
 	// each group be stored with one 64-bit write.
-	n := len(p) + int(int64(len(p))*e.pd.rate>>16) + 6
+	n := len(p) + tail + int(int64(len(p))*e.pd.rate>>16) + 6
 	w := len(dst)
 	dst = slices.Grow(dst, (n+3)/4*5+8)
 	buf := dst[:cap(dst)]
@@ -225,20 +242,24 @@ func (e *PackedEncoder) Append(dst, p []byte) []byte {
 	}
 	var sym [chunk]uint16
 	pd, r, enc, l := e.pd, e.r, &e.enc, e.layout // in locals, so that they stay in registers
-	for len(p) > 0 {
+	for len(p) > 0 || tail > 0 {
 		// A pass fills at most limit symbols, so that neither chunk nor
 		// epoch boundaries are crossed. Pads go first, each where it falls
 		// due among the next n data bytes, noting how many precede each;
 		// then each data byte goes to its index shifted past those pads,
-		// without a branch.
+		// without a branch. After the last data byte, pads run until the
+		// tail is spent and the group is whole.
 		limit := min(chunk, e.left)
 		var before [chunk]uint8
 		n, m, at := 0, 0, 0 // data bytes and pads in the pass; data passed
 		for {
 			n = min(len(p), limit-m)
 			k := at + min(pd.gap(), n-at)
-			if k >= n && !(n == len(p) && (n+m)%4 != 0) {
-				break // no pad due within the pass, and none needed to align
+			if k >= n && !(n == len(p) && ((n+m)%4 != 0 || tail > 0 && n+m < limit)) {
+				break // no pad due within the pass, and none owed at its end
+			}
+			if k == n {
+				tail-- // a pad after the data
 			}
 			pd, at = pd.passed(k-at), k
 			var x uint64
@@ -246,7 +267,7 @@ func (e *PackedEncoder) Append(dst, p []byte) []byte {
 			pd = pd.spent(x)
 			// k+m < limit <= chunk: the masks only drop bounds checks.
 			sym[(k+m)&(chunk-1)] = e.pool[(x&0xffffffff)*uint64(e.pads)>>32]
-			before[k&(chunk-1)]++
+			before[k&(chunk-1)]++ // before[n] may wrap: no data byte reads it
 			m++
 		}
 		pd = pd.passed(n - at)
