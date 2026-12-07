@@ -1,4 +1,4 @@
-![tsudoku：每个字节，都是一道数独](assets/logo.zh_CN.png)
+![tsudoku：4×4 数独](assets/logo.zh_CN.png)
 
 <p align="center"><a href="README.md">English</a> · <a href="docs/getting-started.zh_CN.md">入门</a> · <a href="docs/configuration.zh_CN.md">配置</a> · <a href="docs/protocol.zh_CN.md">协议规范</a></p>
 

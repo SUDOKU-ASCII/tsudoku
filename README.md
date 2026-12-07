@@ -1,4 +1,4 @@
-![tsudoku: every byte, a puzzle](assets/logo.png)
+![tsudoku: 4×4 sudoku](assets/logo.png)
 
 <p align="center"><a href="README.zh_CN.md">中文</a> · <a href="docs/getting-started.md">Getting started</a> · <a href="docs/configuration.md">Configuration</a> · <a href="docs/protocol.md">Protocol</a></p>
 
