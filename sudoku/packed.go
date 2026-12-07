@@ -2,12 +2,12 @@ package sudoku
 
 import (
 	"encoding/binary"
+	"errors"
 	"slices"
 )
 
-// Packed codec (data plane, 1.25x). The stream is a sequence of 10-bit
-// symbols, four per 5-byte group (symbol k of a group occupies bits
-// 10k..10k+9 of the group read as a little-endian 40-bit integer).
+// Packed codec (data plane, 1.25x). The stream is a sequence of symbols,
+// four per 5-byte group as the Layout puts them.
 //
 // Plaintext byte b maps to grid Grids[perm[b]] (perm keyed per direction)
 // and is sent as the five hint values that grid has at the cells of a
@@ -16,11 +16,13 @@ import (
 //
 //	symbol = sum(grid[T[i]] << 2i, i = 0..4)
 //
+// or, in the LowEntropy layout, as the rank of that symbol.
+//
 // The template changes every EpochSymbols symbols, drawn per epoch from a
 // stream both directions share, so that the two directions never use the
-// same template in the same epoch. The 768 symbols that no plaintext byte
-// maps to are padding: decoders skip them, which also lets encoders end
-// every write on a whole group.
+// same template in the same epoch. The symbols that no plaintext byte maps
+// to are padding: decoders skip them, which also lets encoders end every
+// write on a whole group.
 
 // EpochSymbols is the number of symbols, padding included, per epoch.
 const EpochSymbols = 1 << 14
@@ -90,18 +92,21 @@ var (
 func init() {
 	for t := range Templates {
 		for w := range gridOf[t] {
-			gridOf[t][w] = 288
+			gridOf[t][w], ranked[t][w] = 288, 288
 		}
 		for g := range Grids {
 			w := project(&Grids[g], &Templates[t])
 			projected[t][g] = w
 			gridOf[t][w] = uint16(g)
 		}
-		n := 0
+		n, r := 0, uint16(0)
 		for w, g := range gridOf[t] {
 			if g == 288 {
 				nonGrid[t][n] = uint16(w)
 				n++
+			} else {
+				rankOf[t][g], ranked[t][r] = r, g
+				r++
 			}
 		}
 	}
@@ -158,19 +163,22 @@ func (k Keys) templates(d Dir, label string) templates {
 
 // PackedEncoder encodes one direction. It is not safe for concurrent use.
 type PackedEncoder struct {
-	grid [288]uint16
-	ts   templates
-	enc  [256]uint16 // byte -> symbol
-	pool [768]uint16 // padding symbols
-	left int         // symbols left in the epoch
-	r    rng
-	pd   padder
+	grid   [288]uint16
+	ts     templates
+	layout Layout
+	enc    [256]uint16 // byte -> symbol
+	pool   [768]uint16 // padding symbols
+	pads   int         // of pool in use
+	left   int         // symbols left in the epoch
+	r      rng
+	pd     padder
 }
 
-// NewPackedEncoder returns the encoder of direction d. It adds paddingRate
-// pads per data symbol on average; the rate is clamped to [0, 1].
-func NewPackedEncoder(k Keys, d Dir, paddingRate float64) *PackedEncoder {
-	e := &PackedEncoder{grid: k.mapping(d, "tsudoku packed"), ts: k.templates(d, "tsudoku packed")}
+// NewPackedEncoder returns the encoder of direction d in layout l. It adds
+// paddingRate pads per data symbol on average; the rate is clamped to
+// [0, 1].
+func NewPackedEncoder(k Keys, d Dir, l Layout, paddingRate float64) *PackedEncoder {
+	e := &PackedEncoder{grid: k.mapping(d, "tsudoku packed"), ts: k.templates(d, "tsudoku packed"), layout: l}
 	var x uint64
 	e.r, x = newRNG().next()
 	e.pd = newPadder(paddingRate, x)
@@ -180,14 +188,15 @@ func NewPackedEncoder(k Keys, d Dir, paddingRate float64) *PackedEncoder {
 
 func (e *PackedEncoder) rotate() {
 	t := e.ts.next()
-	p := &projected[t]
+	sym := e.layout.symbols(t)
 	for b, g := range e.grid[:256] {
-		e.enc[b] = p[g]
+		e.enc[b] = sym[g]
 	}
-	copy(e.pool[:], nonGrid[t][:])
+	n := copy(e.pool[:], e.layout.nonGrid(t))
 	for i, g := range e.grid[256:] {
-		e.pool[736+i] = p[g]
+		e.pool[n+i] = sym[g]
 	}
+	e.pads = n + 32
 	e.left = EpochSymbols
 }
 
@@ -202,10 +211,10 @@ func (e *PackedEncoder) Append(dst, p []byte) []byte {
 	dst = slices.Grow(dst, (n+3)/4*5+8)
 	buf := dst[:cap(dst)]
 	if e.pd.rate == 0 { // no padding: whole groups straight from p
-		left := e.left
+		left, l := e.left, e.layout
 		for ; len(p) >= 4; p = p[4:] {
-			binary.LittleEndian.PutUint64(buf[w:], uint64(e.enc[p[0]])|uint64(e.enc[p[1]])<<10|
-				uint64(e.enc[p[2]])<<20|uint64(e.enc[p[3]])<<30)
+			binary.LittleEndian.PutUint64(buf[w:], l.word(uint64(e.enc[p[0]])|uint64(e.enc[p[1]])<<10|
+				uint64(e.enc[p[2]])<<20|uint64(e.enc[p[3]])<<30))
 			w += 5
 			if left -= 4; left == 0 {
 				e.rotate()
@@ -215,7 +224,7 @@ func (e *PackedEncoder) Append(dst, p []byte) []byte {
 		e.left = left
 	}
 	var sym [chunk]uint16
-	pd, r, enc := e.pd, e.r, &e.enc // in locals, so that they stay in registers
+	pd, r, enc, l := e.pd, e.r, &e.enc, e.layout // in locals, so that they stay in registers
 	for len(p) > 0 {
 		// A pass fills at most limit symbols, so that neither chunk nor
 		// epoch boundaries are crossed. Pads go first, each where it falls
@@ -236,7 +245,7 @@ func (e *PackedEncoder) Append(dst, p []byte) []byte {
 			r, x = r.next()
 			pd = pd.spent(x)
 			// k+m < limit <= chunk: the masks only drop bounds checks.
-			sym[(k+m)&(chunk-1)] = e.pool[(x&0xffffffff)*768>>32]
+			sym[(k+m)&(chunk-1)] = e.pool[(x&0xffffffff)*uint64(e.pads)>>32]
 			before[k&(chunk-1)]++
 			m++
 		}
@@ -248,8 +257,8 @@ func (e *PackedEncoder) Append(dst, p []byte) []byte {
 		}
 		p = p[n:]
 		for i := 0; i < n+m; i += 4 {
-			binary.LittleEndian.PutUint64(buf[w:], uint64(sym[i])|uint64(sym[i+1])<<10|
-				uint64(sym[i+2])<<20|uint64(sym[i+3])<<30)
+			binary.LittleEndian.PutUint64(buf[w:], l.word(uint64(sym[i])|uint64(sym[i+1])<<10|
+				uint64(sym[i+2])<<20|uint64(sym[i+3])<<30))
 			w += 5
 		}
 		if e.left -= n + m; e.left == 0 {
@@ -264,17 +273,21 @@ func (e *PackedEncoder) Append(dst, p []byte) []byte {
 // a power of two dividing EpochSymbols.
 const chunk = 256
 
+// ErrGroup reports bytes that are not a group of the layout.
+var ErrGroup = errors.New("sudoku: malformed group")
+
 // PackedDecoder decodes one direction. It is not safe for concurrent use.
 type PackedDecoder struct {
-	grid [288]uint16
-	ts   templates
-	dec  [1024]int16 // symbol -> byte, or -1 for padding
-	left int
+	grid   [288]uint16
+	ts     templates
+	layout Layout
+	dec    [1024]int16 // symbol -> byte, or -1 for padding
+	left   int
 }
 
-// NewPackedDecoder returns the decoder of direction d.
-func NewPackedDecoder(k Keys, d Dir) *PackedDecoder {
-	dc := &PackedDecoder{grid: k.mapping(d, "tsudoku packed"), ts: k.templates(d, "tsudoku packed")}
+// NewPackedDecoder returns the decoder of direction d in layout l.
+func NewPackedDecoder(k Keys, d Dir, l Layout) *PackedDecoder {
+	dc := &PackedDecoder{grid: k.mapping(d, "tsudoku packed"), ts: k.templates(d, "tsudoku packed"), layout: l}
 	dc.rotate()
 	return dc
 }
@@ -284,21 +297,27 @@ func (d *PackedDecoder) rotate() {
 	for i := range d.dec {
 		d.dec[i] = -1
 	}
-	p := &projected[t]
+	sym := d.layout.symbols(t)
 	for b, g := range d.grid[:256] {
-		d.dec[p[g]] = int16(b)
+		d.dec[sym[g]] = int16(b)
 	}
 	d.left = EpochSymbols
 }
 
 // Decode decodes the whole groups of src (len(src) must be a multiple of 5)
-// into dst and returns the number of bytes written. dst may be src itself:
-// output never overtakes input, so decoding in place needs no extra buffer.
-func (d *PackedDecoder) Decode(dst, src []byte) int {
-	dec, left, j := &d.dec, d.left, 0
+// into dst and returns the number of bytes written, or ErrGroup at the
+// first group not of the layout. dst may be src itself: output never
+// overtakes input, so decoding in place needs no extra buffer.
+func (d *PackedDecoder) Decode(dst, src []byte) (int, error) {
+	dec, l, left, j, ok := &d.dec, d.layout, d.left, 0, true
 	for ; len(src) >= 5; src = src[5:] {
-		x := uint64(src[0]) | uint64(src[1])<<8 | uint64(src[2])<<16 |
-			uint64(src[3])<<24 | uint64(src[4])<<32
+		var x uint64
+		if l == Dense {
+			x = le40(src)
+		} else if x, ok = ranks(src); !ok {
+			d.left = left
+			return j, ErrGroup
+		}
 		o := dst[j : j+4 : j+4]
 		// Padding decodes to -1: write anyway, advance only on data.
 		v := dec[x&1023]
@@ -319,5 +338,5 @@ func (d *PackedDecoder) Decode(dst, src []byte) int {
 		}
 	}
 	d.left = left
-	return j
+	return j, nil
 }

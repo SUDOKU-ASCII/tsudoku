@@ -49,19 +49,19 @@ type partial struct {
 	count int
 }
 
-// newPackets returns the packets of a session in direction tx. A client
-// passes no down key yet: it learns it from the server hello.
-func newPackets(k sudoku.Keys, tx sudoku.Dir, rate float64) *Packets {
+// newPackets returns the packets of a session in direction tx and layout l.
+// A client passes no down key yet: it learns it from the server hello.
+func newPackets(k sudoku.Keys, tx sudoku.Dir, l sudoku.Layout, rate float64) *Packets {
 	rate = min(max(rate, 0), 1)
 	p := &Packets{
-		enc: sudoku.NewDatagrams(k, tx).NewEncoder(rate),
+		enc: sudoku.NewDatagrams(k, tx, l).NewEncoder(rate),
 		// Symbols per datagram, less the selector and 6 for alignment and
 		// the padder's slack.
 		room:    int(float64(MaxPacket/5*4-7) / (1 + rate)),
 		pending: make(map[uint16]*partial),
 	}
 	if tx == sudoku.Down {
-		p.dec = sudoku.NewDatagrams(k, sudoku.Up)
+		p.dec = sudoku.NewDatagrams(k, sudoku.Up, l)
 	}
 	return p
 }
@@ -184,12 +184,12 @@ func (c *Client) PacketHello() (hello []byte, p *Packets, finish func(pkt []byte
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	p = newPackets(sudoku.Keys{Up: c2s}, sudoku.Up, c.rate)
+	p = newPackets(sudoku.Keys{Up: c2s}, sudoku.Up, c.Layout, c.rate)
 	finish = func(pkt []byte) error {
 		t, _, err := fin(bytes.NewReader(pkt))
 		if err == nil {
 			p.secret = t.key("export")
-			p.dec = sudoku.NewDatagrams(sudoku.Keys{Up: c2s, Down: t.key("s2c")}, sudoku.Down)
+			p.dec = sudoku.NewDatagrams(sudoku.Keys{Up: c2s, Down: t.key("s2c")}, sudoku.Down, c.Layout)
 		}
 		return err
 	}
@@ -203,7 +203,7 @@ func (s *Server) AcceptPacket(hello []byte) (reply []byte, p *Packets, uid UID, 
 	if err != nil {
 		return nil, nil, UID{}, err
 	}
-	p = newPackets(sudoku.Keys{Up: a.c2s, Down: a.s2c}, sudoku.Down, s.rate)
+	p = newPackets(sudoku.Keys{Up: a.c2s, Down: a.s2c}, sudoku.Down, a.layout, s.rate)
 	p.secret = a.export
 	return a.reply, p, a.uid, nil
 }

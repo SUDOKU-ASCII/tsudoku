@@ -7,9 +7,11 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"testing"
+
+	"github.com/SUDOKU-ASCII/tsudoku/sudoku"
 )
 
-func pair(t *testing.T, rate float64) (client, server *Conn, uid UID) {
+func pair(t *testing.T, rate float64, l sudoku.Layout) (client, server *Conn, uid UID) {
 	t.Helper()
 	spriv, spub := GenerateKey()
 	upriv, _ := GenerateKey()
@@ -25,6 +27,7 @@ func pair(t *testing.T, rate float64) (client, server *Conn, uid UID) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cli.Layout = l
 	a, b := tcpPair(t)
 	type result struct {
 		c   *Conn
@@ -56,16 +59,18 @@ func pair(t *testing.T, rate float64) (client, server *Conn, uid UID) {
 }
 
 func TestSession(t *testing.T) {
-	c, s, _ := pair(t, 0.2)
-	msg := bytes.Repeat([]byte("tsudoku"), 20000)
-	go s.Write(msg)
-	got := make([]byte, len(msg))
-	if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, msg) {
-		t.Fatal("downlink mismatch", err)
-	}
-	go c.Write(msg)
-	if _, err := io.ReadFull(s, got); err != nil || !bytes.Equal(got, msg) {
-		t.Fatal("uplink mismatch", err)
+	for _, l := range []sudoku.Layout{sudoku.Dense, sudoku.LowEntropy} {
+		c, s, _ := pair(t, 0.2, l)
+		msg := bytes.Repeat([]byte("tsudoku"), 20000)
+		go s.Write(msg)
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, msg) {
+			t.Fatal("downlink mismatch", l, err)
+		}
+		go c.Write(msg)
+		if _, err := io.ReadFull(s, got); err != nil || !bytes.Equal(got, msg) {
+			t.Fatal("uplink mismatch", l, err)
+		}
 	}
 }
 
@@ -98,6 +103,44 @@ type fakeConn struct {
 
 func (c fakeConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
 func (c fakeConn) Write(p []byte) (int, error) { return c.w.Write(p) }
+
+// TestLowEntropy: every byte of a LowEntropy session, hellos included, is
+// in Alphabet, and the server takes the layout from the first byte.
+func TestLowEntropy(t *testing.T) {
+	spriv, spub := GenerateKey()
+	upriv, _ := GenerateKey()
+	cred, _ := Credential(upriv)
+	srv, _ := NewServer(spriv, []string{cred}, 0.3)
+	cli, _ := NewClient(spub, upriv, 0.3)
+	cli.Layout = sudoku.LowEntropy
+	var up, down bytes.Buffer
+	c, _ := cli.Handshake(fakeConn{w: &up})
+	c.Write([]byte("up"))
+	if !inAlphabet(up.Bytes()) {
+		t.Fatal("client byte not in Alphabet")
+	}
+	s, _, err := srv.Handshake(fakeConn{r: bytes.NewReader(up.Bytes()), w: &down})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 2)
+	if _, err := io.ReadFull(s, got); err != nil || string(got) != "up" {
+		t.Fatalf("uplink %q %v", got, err)
+	}
+	s.Write([]byte("down"))
+	if !inAlphabet(down.Bytes()) {
+		t.Fatal("server byte not in Alphabet")
+	}
+}
+
+func inAlphabet(p []byte) bool {
+	for _, b := range p {
+		if bytes.IndexByte(sudoku.Alphabet[:], b) < 0 {
+			return false
+		}
+	}
+	return true
+}
 
 func TestHandshakeRejects(t *testing.T) {
 	spriv, spub := GenerateKey()
@@ -136,11 +179,18 @@ func TestHandshakeRejects(t *testing.T) {
 }
 
 func TestPackets(t *testing.T) {
+	for _, l := range []sudoku.Layout{sudoku.Dense, sudoku.LowEntropy} {
+		testPackets(t, l)
+	}
+}
+
+func testPackets(t *testing.T, l sudoku.Layout) {
 	spriv, spub := GenerateKey()
 	upriv, _ := GenerateKey()
 	cred, _ := Credential(upriv)
 	srv, _ := NewServer(spriv, []string{cred}, 0.2)
 	cli, _ := NewClient(spub, upriv, 0.2)
+	cli.Layout = l
 	hello, cp, finish, err := cli.PacketHello()
 	if err != nil || len(hello) > MaxPacket {
 		t.Fatal(err, len(hello))
@@ -151,6 +201,9 @@ func TestPackets(t *testing.T) {
 	}
 	if _, _, _, err := srv.AcceptPacket(hello); err == nil {
 		t.Fatal("replayed hello accepted")
+	}
+	if l == sudoku.LowEntropy && !(inAlphabet(hello) && inAlphabet(reply)) {
+		t.Fatal("hello byte not in Alphabet")
 	}
 	if finish([]byte("garbage")) == nil || finish(reply) != nil {
 		t.Fatal("server hello not verified")
@@ -165,8 +218,8 @@ func TestPackets(t *testing.T) {
 		rand.Read(msg)
 		want[string(msg)] = true
 		cp.Encode(msg, func(b []byte) error {
-			if len(b) > MaxPacket {
-				t.Fatalf("datagram of %d bytes", len(b))
+			if len(b) > MaxPacket || l == sudoku.LowEntropy && !inAlphabet(b) {
+				t.Fatalf("datagram of %d bytes, layout %d", len(b), l)
 			}
 			wire = append(wire, append([]byte(nil), b...))
 			return nil
@@ -188,4 +241,10 @@ func TestPackets(t *testing.T) {
 	if _, ok := sp.Decode(lost); !ok {
 		t.Fatal("late datagram not reassembled")
 	}
+	sp.Encode([]byte("down"), func(b []byte) error {
+		if msg, ok := cp.Decode(b); !ok || string(msg) != "down" {
+			t.Fatal("downlink mismatch")
+		}
+		return nil
+	})
 }

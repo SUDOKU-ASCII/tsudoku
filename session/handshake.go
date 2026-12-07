@@ -15,7 +15,8 @@ import (
 )
 
 // Handshake (docs/protocol.md, "Handshake"). Both messages travel ASCII
-// encoded; the tables are derived from the server public key S.
+// encoded; the tables are derived from the server public key S. The first
+// byte of the client hello tells the layout of the whole session.
 //
 //	client hello: E | head | body | tag
 //	  head = uid(8) | len(body)(2)        masked with k_es
@@ -53,12 +54,15 @@ func extensions(prefix, maxPad int) []byte {
 }
 
 // asciiReader decodes the plaintext of one ASCII message and keeps the raw
-// bytes read past it, which already belong to the packed stream.
+// bytes read past it, which already belong to the packed stream. Without
+// a decoder, it takes the layout from the first byte.
 type asciiReader struct {
-	r   io.Reader
-	d   *sudoku.ASCIIDecoder
-	raw []byte
-	buf []byte
+	r      io.Reader
+	a      *sudoku.ASCII
+	d      *sudoku.ASCIIDecoder
+	layout sudoku.Layout
+	raw    []byte
+	buf    []byte
 }
 
 func (a *asciiReader) full(dst []byte) error {
@@ -75,6 +79,10 @@ func (a *asciiReader) full(dst []byte) error {
 				return err
 			}
 			a.raw = a.buf[:n]
+		}
+		if a.d == nil {
+			a.layout = sudoku.LayoutOf(a.raw[0])
+			a.d = a.a.NewDecoder(a.layout)
 		}
 		n, used, err := a.d.Decode(dst[got:], a.raw)
 		if err != nil {
@@ -102,6 +110,10 @@ type Client struct {
 	ss       []byte
 	up, down *sudoku.ASCII
 	rate     float64
+
+	// Layout is the layout of the session's codecs in both directions,
+	// sudoku.Dense unless set before the first handshake.
+	Layout sudoku.Layout
 }
 
 // NewClient takes the encoded server public key and user private key.
@@ -130,14 +142,14 @@ func (c *Client) Handshake(conn net.Conn) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	sc := newConn(conn, sudoku.NewPackedEncoder(sudoku.Keys{Up: c2s}, sudoku.Up, c.rate))
+	sc := newConn(conn, sudoku.NewPackedEncoder(sudoku.Keys{Up: c2s}, sudoku.Up, c.Layout, c.rate))
 	sc.out = msg
 	sc.hello = func() error {
 		t, rest, err := finish(conn)
 		if err != nil {
 			return err
 		}
-		sc.dec = sudoku.NewPackedDecoder(sudoku.Keys{Up: c2s, Down: t.key("s2c")}, sudoku.Down)
+		sc.dec = sudoku.NewPackedDecoder(sudoku.Keys{Up: c2s, Down: t.key("s2c")}, sudoku.Down, c.Layout)
 		sc.in = rest
 		return nil
 	}
@@ -173,7 +185,7 @@ func (c *Client) hello(maxPad int) (msg, c2s []byte, finish func(r io.Reader) (t
 
 	finish = func(conn io.Reader) (*transcript, []byte, error) {
 		t := *t // a copy: a failed attempt must leave the transcript as it was
-		r := asciiReader{r: conn, d: c.down.NewDecoder()}
+		r := asciiReader{r: conn, d: c.down.NewDecoder(c.Layout)}
 		m := make([]byte, 34)
 		if err := r.full(m); err != nil {
 			return nil, nil, err
@@ -206,7 +218,7 @@ func (c *Client) hello(maxPad int) (msg, c2s []byte, finish func(r io.Reader) (t
 		t.absorb(body)
 		return &t, r.rest(), nil
 	}
-	return c.up.NewEncoder(c.rate).Append(nil, msg), t.key("c2s"), finish, nil
+	return c.up.NewEncoder(c.Layout, c.rate).Append(nil, msg), t.key("c2s"), finish, nil
 }
 
 type user struct {
@@ -258,9 +270,9 @@ func (s *Server) Handshake(conn net.Conn) (*Conn, UID, error) {
 		return nil, UID{}, err
 	}
 	k := sudoku.Keys{Up: a.c2s, Down: a.s2c}
-	sc := newConn(conn, sudoku.NewPackedEncoder(k, sudoku.Down, s.rate))
+	sc := newConn(conn, sudoku.NewPackedEncoder(k, sudoku.Down, a.layout, s.rate))
 	sc.out = a.reply
-	sc.dec = sudoku.NewPackedDecoder(k, sudoku.Up)
+	sc.dec = sudoku.NewPackedDecoder(k, sudoku.Up, a.layout)
 	sc.in = a.rest
 	return sc, a.uid, nil
 }
@@ -272,12 +284,13 @@ type accepted struct {
 	export   []byte // key for the protocol a native UDP session carries
 	rest     []byte // bytes read past the client hello
 	uid      UID
+	layout   sudoku.Layout
 }
 
 // accept reads and verifies a client hello from conn and builds the server
 // hello with at most maxPad padding bytes.
 func (s *Server) accept(conn io.Reader, maxPad int) (*accepted, error) {
-	r := asciiReader{r: conn, d: s.up.NewDecoder()}
+	r := asciiReader{r: conn, a: s.up}
 	m := make([]byte, 42)
 	if err := r.full(m); err != nil {
 		return nil, err
@@ -315,7 +328,7 @@ func (s *Server) accept(conn io.Reader, maxPad int) (*accepted, error) {
 	if d := time.Since(sent); d > maxSkew || d < -maxSkew || s.seen.replayed(m[:16]) {
 		return nil, errAuth
 	}
-	a := &accepted{c2s: t.key("c2s"), rest: r.rest(), uid: u.uid}
+	a := &accepted{c2s: t.key("c2s"), rest: r.rest(), uid: u.uid, layout: r.layout}
 
 	f, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	ee, _ := f.ECDH(e) // e passed es, so it is not low order
@@ -335,7 +348,7 @@ func (s *Server) accept(conn io.Reader, maxPad int) (*accepted, error) {
 	tag := t.tag(k, reply)
 	t.absorb(append(reply, tag...))
 	msg = append(append(append(msg, head...), reply...), tag...)
-	a.reply = s.down.NewEncoder(s.rate).Append(nil, msg)
+	a.reply = s.down.NewEncoder(a.layout, s.rate).Append(nil, msg)
 	a.s2c, a.export = t.key("s2c"), t.key("export")
 	return a, nil
 }

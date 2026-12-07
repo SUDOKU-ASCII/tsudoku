@@ -32,6 +32,7 @@ import (
 	"github.com/SUDOKU-ASCII/tsudoku/proxy"
 	"github.com/SUDOKU-ASCII/tsudoku/route"
 	"github.com/SUDOKU-ASCII/tsudoku/session"
+	"github.com/SUDOKU-ASCII/tsudoku/sudoku"
 	"github.com/SUDOKU-ASCII/tsudoku/users"
 )
 
@@ -50,13 +51,14 @@ type config struct {
 	Reverse  string         `json:"reverse,omitempty"`  // server: the reverse port, where exposed names are served
 	Outbound string         `json:"outbound,omitempty"` // server: "direct", or socks5://[user:pass@]host:port that targets are reached through
 
-	Server    string            `json:"server,omitempty"`     // client: server host:port, or where to reach httpht.host
-	ServerKey string            `json:"server-key,omitempty"` // client: server public key
-	Conns     int               `json:"conns,omitempty"`      // client: sessions in the pool
-	Mode      string            `json:"mode,omitempty"`       // client: pac, global or direct
-	Rules     []string          `json:"rules,omitempty"`      // client: lists and rules; absent: route.Default
-	DNS       []string          `json:"dns,omitempty"`        // client: DoH servers; absent: doh.Servers
-	Expose    map[string]string `json:"expose,omitempty"`     // client: name: host:port, served on the server's reverse port
+	Server     string            `json:"server,omitempty"`      // client: server host:port, or where to reach httpht.host
+	ServerKey  string            `json:"server-key,omitempty"`  // client: server public key
+	LowEntropy bool              `json:"low-entropy,omitempty"` // client: the session's LowEntropy layout
+	Conns      int               `json:"conns,omitempty"`       // client: sessions in the pool
+	Mode       string            `json:"mode,omitempty"`        // client: pac, global or direct
+	Rules      []string          `json:"rules,omitempty"`       // client: lists and rules; absent: route.Default
+	DNS        []string          `json:"dns,omitempty"`         // client: DoH servers; absent: doh.Servers
+	Expose     map[string]string `json:"expose,omitempty"`      // client: name: host:port, served on the server's reverse port
 }
 
 type httphtConfig struct {
@@ -331,6 +333,9 @@ func client(cfg *config) error {
 	hc, err := session.NewClient(cfg.ServerKey, cfg.PrivateKey, cfg.PaddingRate)
 	if err != nil {
 		return err
+	}
+	if cfg.LowEntropy {
+		hc.Layout = sudoku.LowEntropy
 	}
 	rt, err := route.New(cfg.Mode, cfg.Rules)
 	if err != nil {

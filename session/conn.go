@@ -92,7 +92,10 @@ func (c *Conn) Read(p []byte) (int, error) {
 			n, err = c.Conn.Read(p[h:])
 		}
 		whole := (h + n) / 5 * 5
-		m := c.dec.Decode(p, p[:whole])
+		m, derr := c.dec.Decode(p, p[:whole])
+		if derr != nil {
+			return m, derr
+		}
 		c.have = copy(c.part[:], p[whole:h+n])
 		if m > 0 || err != nil {
 			return m, err
