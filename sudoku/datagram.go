@@ -77,6 +77,9 @@ func (e *DatagramEncoder) Append(dst, p []byte) []byte {
 	dst = slices.Grow(dst, (n+3)/4*5+8)
 	buf := dst[:cap(dst)]
 	acc, m := uint64(l.symbols(d.base)[grid[byte(x)]]), 1 // the open group, and its symbols
+	// Groups go on the wire as they are, or through base93 when not Dense,
+	// spelled out at each store: a helper would be too big to inline, and
+	// a call per group would cost the Dense layout more than half its speed.
 	for {
 		// The data up to the next pad: into the open group, then whole
 		// groups, then the rest into a new open group.
@@ -87,14 +90,20 @@ func (e *DatagramEncoder) Append(dst, p []byte) []byte {
 		for ; m != 0 && len(q) > 0; q = q[1:] {
 			acc |= uint64(proj[grid[q[0]]]) << (10 * m)
 			if m++; m == 4 {
-				binary.LittleEndian.PutUint64(buf[w:], l.word(acc))
+				if l != Dense {
+					acc = base93(acc)
+				}
+				binary.LittleEndian.PutUint64(buf[w:], acc)
 				w += 5
 				acc, m = 0, 0
 			}
 		}
 		for ; len(q) >= 4; q = q[4:] {
-			binary.LittleEndian.PutUint64(buf[w:], l.word(uint64(proj[grid[q[0]]])|uint64(proj[grid[q[1]]])<<10|
-				uint64(proj[grid[q[2]]])<<20|uint64(proj[grid[q[3]]])<<30))
+			g := groupVia(grid, proj, q)
+			if l != Dense {
+				g = base93(g)
+			}
+			binary.LittleEndian.PutUint64(buf[w:], g)
 			w += 5
 		}
 		for _, b := range q {
@@ -115,7 +124,10 @@ func (e *DatagramEncoder) Append(dst, p []byte) []byte {
 		}
 		acc |= uint64(s) << (10 * m)
 		if m++; m == 4 {
-			binary.LittleEndian.PutUint64(buf[w:], l.word(acc))
+			if l != Dense {
+				acc = base93(acc)
+			}
+			binary.LittleEndian.PutUint64(buf[w:], acc)
 			w += 5
 			acc, m = 0, 0
 		}
@@ -131,13 +143,15 @@ func (d *Datagrams) Decode(dst, src []byte) (int, error) {
 	if len(src) == 0 || len(src)%5 != 0 {
 		return 0, errDatagram
 	}
-	l, x, ok := d.layout, uint64(0), true
+	l, ok := d.layout, true
+	var s0, s1, s2, s3 uint64 // the symbols of a group, in their low 10 bits
 	if l == Dense {
-		x = le40(src)
+		x := le40(src)
+		s0, s1, s2, s3 = x, x>>10, x>>20, x>>30
 	} else {
-		x, ok = ranks(src)
+		s0, s1, s2, s3, ok = ranks(number(src))
 	}
-	sel := d.byteOf[l.grids(d.base)[x&1023]]
+	sel := d.byteOf[l.grids(d.base)[s0&1023]]
 	if !ok || sel < 0 {
 		return 0, errDatagram
 	}
@@ -145,18 +159,17 @@ func (d *Datagrams) Decode(dst, src []byte) (int, error) {
 	// As in PackedDecoder.Decode, padding decodes to -1: write anyway,
 	// advance only on data. The first group goes on past the selector.
 	j := 0
-	for range 3 {
-		x >>= 10
-		v := byteOf[tab[x&1023]]
+	for _, s := range [3]uint64{s1, s2, s3} {
+		v := byteOf[tab[s&1023]]
 		dst[j] = byte(v)
 		j += 1 + int(v>>15)
 	}
+	if l != Dense {
+		return d.decodeLow(dst, src[5:], j, tab)
+	}
+	// Each layout has a loop of its own, as the encoders do.
 	for src = src[5:]; len(src) >= 5; src = src[5:] {
-		if l == Dense {
-			x = le40(src)
-		} else if x, ok = ranks(src); !ok {
-			return 0, errDatagram
-		}
+		x := le40(src)
 		o := dst[j : j+4 : j+4]
 		v := byteOf[tab[x&1023]]
 		o[0] = byte(v)
@@ -168,6 +181,32 @@ func (d *Datagrams) Decode(dst, src []byte) (int, error) {
 		o[n&3] = byte(v)
 		n += 1 + int(v>>15)
 		v = byteOf[tab[x>>30&1023]]
+		o[n&3] = byte(v)
+		j += n + 1 + int(v>>15)
+	}
+	return j, nil
+}
+
+// decodeLow is the loop of Decode for LowEntropy groups, from dst[j:] on,
+// under template table tab.
+func (d *Datagrams) decodeLow(dst, src []byte, j int, tab *[1024]uint16) (int, error) {
+	byteOf := &d.byteOf
+	for ; len(src) >= 5; src = src[5:] {
+		s0, s1, s2, s3, ok := ranks(number(src))
+		if !ok {
+			return 0, errDatagram
+		}
+		o := dst[j : j+4 : j+4]
+		v := byteOf[tab[s0&1023]]
+		o[0] = byte(v)
+		n := 1 + int(v>>15)
+		v = byteOf[tab[s1&1023]]
+		o[n&3] = byte(v)
+		n += 1 + int(v>>15)
+		v = byteOf[tab[s2&1023]]
+		o[n&3] = byte(v)
+		n += 1 + int(v>>15)
+		v = byteOf[tab[s3&1023]]
 		o[n&3] = byte(v)
 		j += n + 1 + int(v>>15)
 	}

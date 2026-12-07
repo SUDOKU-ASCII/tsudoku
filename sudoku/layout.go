@@ -1,6 +1,9 @@
 package sudoku
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // A Layout is how the packed and datagram codecs put symbols on the wire,
 // four to a 5-byte group.
@@ -80,38 +83,110 @@ func (l Layout) nonGrid(t int) []uint16 {
 	return nil
 }
 
-// word returns the five bytes of group g on the wire, little-endian in a
-// uint64. The codecs hold a group as its four symbols in 10-bit fields, the
-// first sent in the lowest: a Dense group as it is on the wire.
-func (l Layout) word(g uint64) uint64 {
+// encode writes the whole groups of p at buf, each byte b as symbol
+// sym[b], and returns the bytes written; buf needs 3 spare bytes.
+//
+// Each layout has a loop of its own: in a loop shared with LowEntropy,
+// base93 slows the Dense layout by a quarter.
+func (l Layout) encode(buf, p []byte, sym *[256]uint16) int {
+	w := 0
 	if l == Dense {
-		return g
+		for ; len(p) >= 4; p = p[4:] {
+			binary.LittleEndian.PutUint64(buf[w:], group(sym, p))
+			w += 5
+		}
+	} else {
+		for ; len(p) >= 4; p = p[4:] {
+			binary.LittleEndian.PutUint64(buf[w:], base93(group(sym, p)))
+			w += 5
+		}
 	}
-	return base93(g)
+	return w
 }
 
-// le40 reads a Dense group; ranks reads a LowEntropy one.
+// group returns the symbols of p's first four bytes as a group.
+func group(sym *[256]uint16, p []byte) uint64 {
+	p = p[:4]
+	return uint64(sym[p[0]]) | uint64(sym[p[1]])<<10 | uint64(sym[p[2]])<<20 | uint64(sym[p[3]])<<30
+}
+
+// groupVia is group with each byte b as symbol sym[grid[b]].
+func groupVia(grid, sym *[288]uint16, p []byte) uint64 {
+	p = p[:4]
+	return uint64(sym[grid[p[0]]]) | uint64(sym[grid[p[1]]])<<10 |
+		uint64(sym[grid[p[2]]])<<20 | uint64(sym[grid[p[3]]])<<30
+}
+
+// pack writes sym, four symbols to a group, at buf and returns the bytes
+// written; len(sym) must be a multiple of 4, and buf needs 3 spare bytes.
+// Each layout has a loop of its own, as in encode.
+func (l Layout) pack(buf []byte, sym []uint16) int {
+	w := 0
+	if l == Dense {
+		for ; len(sym) >= 4; sym = sym[4:] {
+			binary.LittleEndian.PutUint64(buf[w:], groupOf(sym))
+			w += 5
+		}
+	} else {
+		for ; len(sym) >= 4; sym = sym[4:] {
+			binary.LittleEndian.PutUint64(buf[w:], base93(groupOf(sym)))
+			w += 5
+		}
+	}
+	return w
+}
+
+// groupOf returns the first four symbols of sym as a group.
+func groupOf(sym []uint16) uint64 {
+	sym = sym[:4]
+	return uint64(sym[0]) | uint64(sym[1])<<10 | uint64(sym[2])<<20 | uint64(sym[3])<<30
+}
+
+// le40 reads a Dense group.
 func le40(b []byte) uint64 {
 	return uint64(binary.LittleEndian.Uint32(b)) | uint64(b[4])<<32
 }
 
-// base93 writes the ranks of g as five base-93 digits. The number splits at
-// 93³ into two digits and three, the low part in 32 bits; pairs writes two
-// digits at once. The remainders past the split only drop bounds checks.
+// The LowEntropy digits come out of a number in fixed point, without
+// division: with m = ⌈2⁶⁴ / bᵏ⌉, the 128-bit product v·m holds ⌊v / bᵏ⌋
+// in its high word and the fraction (v mod bᵏ) / bᵏ in its low word, and
+// each further multiplication of the fraction by b moves the next digit
+// into the high word. The product overshoots by less than v < 93⁵ < 2³³,
+// and a digit stays exact while the overshoot times bᵏ stays below 2⁶⁴:
+// here bᵏ is 93³ or 288³, both below 2²⁵.
+const (
+	inv93p3  = (1<<64-1)/(93*93*93) + 1    // ⌈2⁶⁴ / 93³⌉
+	inv288p3 = (1<<64-1)/(288*288*288) + 1 // ⌈2⁶⁴ / 288³⌉
+)
+
+// base93 writes the ranks of g as five base-93 digits, the first two and
+// the last two at once through pairs.
 func base93(g uint64) uint64 {
-	v := (g&1023)*(288*288*288) + (g>>10&1023)*(288*288) + (g>>20&1023)*288 + g>>30
-	hi, lo := v/(93*93*93), uint32(v%(93*93*93))
-	return uint64(pairs[hi%(93*93)]) | uint64(Alphabet[lo/(93*93)%93])<<16 | uint64(pairs[lo%(93*93)])<<24
+	v := ((g&1023)*288+g>>10&1023)*(288*288) + (g>>20&1023)*288 + g>>30
+	d01, f := bits.Mul64(v, inv93p3)
+	d2, f := bits.Mul64(f, 93)
+	d34, _ := bits.Mul64(f, 93*93)
+	return uint64(pairs[d01]) | uint64(Alphabet[d2])<<16 | uint64(pairs[d34])<<24
 }
 
-// ranks reads five base-93 digits back into a group. They are one if every
-// byte is in Alphabet and the number is below 288⁴.
-func ranks(b []byte) (uint64, bool) {
+// number reads the five base-93 digits of a LowEntropy group as a number,
+// along with the union of the digits: a byte off Alphabet sets its top bit.
+func number(b []byte) (v uint64, digits uint8) {
 	b = b[:5]
 	d0, d1, d2, d3, d4 := digit[b[0]], digit[b[1]], digit[b[2]], digit[b[3]], digit[b[4]]
-	v := (uint64(d0)*93+uint64(d1))*(93*93*93) + uint64((uint32(d2)*93+uint32(d3))*93+uint32(d4))
-	r0, low := v/(288*288*288), uint32(v%(288*288*288))
-	r1, r23 := low/(288*288), low%(288*288)
-	return r0 | uint64(r1)<<10 | uint64(r23/288)<<20 | uint64(r23%288)<<30,
-		(d0|d1|d2|d3|d4) < 0x80 && r0 < 288
+	return (uint64(d0)*93+uint64(d1))*(93*93*93) + uint64((uint32(d2)*93+uint32(d3))*93+uint32(d4)),
+		d0 | d1 | d2 | d3 | d4
+}
+
+// ranks splits the number of a group into its four ranks, the first sent
+// first. The group is one of the layout if every byte is in Alphabet and
+// the number is below 288⁴, that is, the first rank below 288. The ranks
+// come apart, rather than as a group, so that each can be looked up as
+// soon as it is known.
+func ranks(v uint64, digits uint8) (r0, r1, r2, r3 uint64, ok bool) {
+	r0, f := bits.Mul64(v, inv288p3)
+	r1, f = bits.Mul64(f, 288)
+	r2, f = bits.Mul64(f, 288)
+	r3, _ = bits.Mul64(f, 288)
+	return r0, r1, r2, r3, digits < 0x80 && r0 < 288
 }

@@ -1,7 +1,6 @@
 package sudoku
 
 import (
-	"encoding/binary"
 	"errors"
 	"slices"
 )
@@ -227,18 +226,13 @@ func (e *PackedEncoder) append(dst, p []byte, tail int) []byte {
 	w := len(dst)
 	dst = slices.Grow(dst, (n+3)/4*5+8)
 	buf := dst[:cap(dst)]
-	if e.pd.rate == 0 { // no padding: whole groups straight from p
-		left, l := e.left, e.layout
-		for ; len(p) >= 4; p = p[4:] {
-			binary.LittleEndian.PutUint64(buf[w:], l.word(uint64(e.enc[p[0]])|uint64(e.enc[p[1]])<<10|
-				uint64(e.enc[p[2]])<<20|uint64(e.enc[p[3]])<<30))
-			w += 5
-			if left -= 4; left == 0 {
-				e.rotate()
-				left = EpochSymbols
-			}
+	for e.pd.rate == 0 && len(p) >= 4 { // no padding: whole groups straight from p, an epoch at a time
+		k := min(len(p), e.left) &^ 3
+		w += e.layout.encode(buf[w:], p[:k], &e.enc)
+		p = p[k:]
+		if e.left -= k; e.left == 0 {
+			e.rotate()
 		}
-		e.left = left
 	}
 	var sym [chunk]uint16
 	pd, r, enc, l := e.pd, e.r, &e.enc, e.layout // in locals, so that they stay in registers
@@ -277,11 +271,7 @@ func (e *PackedEncoder) append(dst, p []byte, tail int) []byte {
 			sym[(j+shift)&(chunk-1)] = enc[b]
 		}
 		p = p[n:]
-		for i := 0; i < n+m; i += 4 {
-			binary.LittleEndian.PutUint64(buf[w:], l.word(uint64(sym[i])|uint64(sym[i+1])<<10|
-				uint64(sym[i+2])<<20|uint64(sym[i+3])<<30))
-			w += 5
-		}
+		w += l.pack(buf[w:], sym[:n+m])
 		if e.left -= n + m; e.left == 0 {
 			e.rotate()
 		}
@@ -330,15 +320,18 @@ func (d *PackedDecoder) rotate() {
 // first group not of the layout. dst may be src itself: output never
 // overtakes input, so decoding in place needs no extra buffer.
 func (d *PackedDecoder) Decode(dst, src []byte) (int, error) {
-	dec, l, left, j, ok := &d.dec, d.layout, d.left, 0, true
+	// Each layout has a loop of its own, as the encoders do.
+	if d.layout == Dense {
+		return d.decodeDense(dst, src), nil
+	}
+	return d.decodeLow(dst, src)
+}
+
+// decodeDense is Decode for Dense groups, which are all valid.
+func (d *PackedDecoder) decodeDense(dst, src []byte) int {
+	dec, left, j := &d.dec, d.left, 0
 	for ; len(src) >= 5; src = src[5:] {
-		var x uint64
-		if l == Dense {
-			x = le40(src)
-		} else if x, ok = ranks(src); !ok {
-			d.left = left
-			return j, ErrGroup
-		}
+		x := le40(src)
 		o := dst[j : j+4 : j+4]
 		// Padding decodes to -1: write anyway, advance only on data.
 		v := dec[x&1023]
@@ -351,6 +344,38 @@ func (d *PackedDecoder) Decode(dst, src []byte) (int, error) {
 		o[n&3] = byte(v)
 		n += 1 + int(v>>15)
 		v = dec[x>>30&1023]
+		o[n&3] = byte(v)
+		j += n + 1 + int(v>>15)
+		if left -= 4; left == 0 {
+			d.rotate()
+			left = EpochSymbols
+		}
+	}
+	d.left = left
+	return j
+}
+
+// decodeLow is Decode for LowEntropy groups. Its loop is decodeDense's but
+// for how a group is read, and that a group may fail.
+func (d *PackedDecoder) decodeLow(dst, src []byte) (int, error) {
+	dec, left, j := &d.dec, d.left, 0
+	for ; len(src) >= 5; src = src[5:] {
+		s0, s1, s2, s3, ok := ranks(number(src))
+		if !ok {
+			d.left = left
+			return j, ErrGroup
+		}
+		o := dst[j : j+4 : j+4]
+		v := dec[s0&1023]
+		o[0] = byte(v)
+		n := 1 + int(v>>15)
+		v = dec[s1&1023]
+		o[n&3] = byte(v)
+		n += 1 + int(v>>15)
+		v = dec[s2&1023]
+		o[n&3] = byte(v)
+		n += 1 + int(v>>15)
+		v = dec[s3&1023]
 		o[n&3] = byte(v)
 		j += n + 1 + int(v>>15)
 		if left -= 4; left == 0 {

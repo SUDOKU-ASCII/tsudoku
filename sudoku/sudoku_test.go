@@ -148,6 +148,33 @@ func TestBlurred(t *testing.T) {
 	}
 }
 
+// TestBase93 checks the fixed-point digits against division, at both ends
+// of [0, 288⁴) and at a stride through it.
+func TestBase93(t *testing.T) {
+	const top = 288 * 288 * 288 * 288
+	check := func(v uint64) {
+		g := v/(288*288*288) | v/(288*288)%288<<10 | v/288%288<<20 | v%288<<30
+		var want [8]byte
+		for i, x := 0, v; i < 5; i++ {
+			want[4-i], x = Alphabet[x%93], x/93
+		}
+		w := binary.LittleEndian.AppendUint64(nil, base93(g))
+		if !bytes.Equal(w, want[:]) {
+			t.Fatalf("%d: % x, want % x", v, w, want)
+		}
+		if r0, r1, r2, r3, ok := ranks(number(w)); !ok || r0|r1<<10|r2<<20|r3<<30 != g {
+			t.Fatalf("%d does not read back", v)
+		}
+	}
+	for v := uint64(0); v < 1<<16; v++ {
+		check(v)
+		check(top - 1 - v)
+	}
+	for v := uint64(1 << 16); v < top; v += 7919 {
+		check(v)
+	}
+}
+
 func inAlphabet(p []byte) bool {
 	for _, b := range p {
 		if digit[b] == 0xFF {
@@ -182,14 +209,14 @@ func TestLowEntropy(t *testing.T) {
 	if !bytes.Equal(w, []byte{0x6c, 0x83, 0x4c, 0x05, 0x86}) {
 		t.Fatalf("group % x", w)
 	}
-	if x, ok := ranks(w); !ok || x != g {
+	if r0, r1, r2, r3, ok := ranks(number(w)); !ok || r0|r1<<10|r2<<20|r3<<30 != g {
 		t.Fatal("group does not read back")
 	}
 	for _, bad := range [][]byte{
 		{0x6c, 0x83, 0x4c, 0x05, 0xFF}, // 0xFF is not in Alphabet
 		{0x87, 0x86, 0x86, 0x86, 0x86}, // 93⁵ - 1 >= 288⁴
 	} {
-		if _, ok := ranks(bad); ok {
+		if _, _, _, _, ok := ranks(number(bad)); ok {
 			t.Fatalf("% x read as a group", bad)
 		}
 	}
