@@ -23,8 +23,9 @@ Every field of a configuration, and how each part behaves, is in
 ## Features
 
 - Every byte on the wire is a hint of a 4×4 sudoku: it looks like
-  printable ASCII during the handshake, and 5-hint sudoku after it.
-  Padding is inserted at random positions.
+  printable ASCII during the handshake, and 5-hint sudoku after it; or,
+  if the client asks, low-entropy bytes throughout, as in the original
+  sudoku's entropy layout. Padding is inserted at random positions.
 - The handshake is X25519 in the manner of Noise: mutually authenticated,
   forward secret, replay-protected (a replay cache within a 2-minute
   window) and 0-RTT, the first request being sent with the hello. Fields
@@ -135,6 +136,18 @@ cell $c$ is the byte `0x40 | v<<4 | c`, a letter or one of
 the cells may then vary with the grid, four hints suffice, whose values
 occur together in the byte's grid alone. A hello thus reads as a line of
 jumbled text.
+
+**A session can also be low-entropy.** With the client field
+`low-entropy`, the handshake takes the hint bytes of the original sudoku's
+entropy layout: value $v$ in cell $c$ is the byte `v<<5 | c`, padding
+being `0x10..0x17` or `0x80..0x87`, and the first byte, never one of the
+text ones, tells the server the layout. After it, the symbol of a grid is
+the rank of its projection among the 288 under the template, from 0 to
+287. Four ranks make a number below $288^4 < 93^5$, written as five
+base-93 digits over a fixed alphabet of 93 bytes, those of the entropy
+layout and `0x30..0x3C`: as many bytes as before. Every byte of the
+session then has about 3 bits set, and padding after the handshake is the
+32 spare grids alone.
 
 ## License
 

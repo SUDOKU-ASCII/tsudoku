@@ -97,6 +97,7 @@ minute and on exit.
 | `expose` | | services to expose, `{"name": "host:port"}`, or a URL to mount; see Reverse proxy |
 | `api` | | the dashboard API; see API |
 | `padding-rate` | `0` | padding per data unit, in `[0, 1]`, at most 0.2 recommended |
+| `low-entropy` | `false` | send the whole session, handshake included, in the low-entropy layout: bytes with about 3 bits set, at the same 1.25x after the handshake; needs a server of this version or later |
 | `log` | `info` | `error`, `warn`, `info` or `debug` |
 
 ### API
@@ -166,6 +167,7 @@ three services of its network; `httpht.host` is used only with
   "expose": {"/music": "192.168.1.10:4533", "/luci": "http://192.168.1.1/", "ssh": "192.168.1.1:22"},
   "api": {"listen": "127.0.0.1:9090", "secret": "a-long-random-string", "ui": "/usr/local/share/zashboard"},
   "padding-rate": 0.1,
+  "low-entropy": false,
   "log": "info"
 }
 ```

@@ -30,7 +30,7 @@ httpht  the TCP byte stream above, carried by HTTP POST requests
 ```
 
 Everything on the wire is sudoku symbols: hints (ASCII) during the
-handshake, packed 10-bit symbols afterwards. The client always speaks first
+handshake, packed 5-hint symbols afterwards. The client always speaks first
 and never waits for the server before sending data (0-RTT). A server that
 cannot verify what it receives never answers itself: it hands the
 connection to a fallback service.
@@ -96,29 +96,29 @@ The ASCII codec carries the handshake only. Its tables are keyed by the raw
 `perm = Perm(288)` of the stream. Byte `b` maps to grid `Grids[perm[b]]`;
 grids `perm[256..287]` carry no byte.
 
-A hint for value `v` at cell `c` is the byte `0x40 | v<<4 | c`. Hint `0x7F`
-(value 3 at cell 15) is sent as `'\n'` (0x0A). A byte is sent as four hints
-at distinct cells, in any order, whose cell values occur together in exactly
-that grid. The encoder SHOULD pick a quadruple uniformly among all such
-quadruples and SHOULD shuffle the four hints. Padding bytes are
-`0x20..0x3F` and may appear before any hint.
+A byte is sent as four hints, each a value at a cell, at distinct cells,
+in any order, whose cell values occur together in exactly that grid. The
+encoder SHOULD pick a quadruple uniformly among all such quadruples and
+SHOULD shuffle the four hints. Padding bytes may appear before any hint.
+Hints and padding take the bytes of the session's layout (see Layouts
+under the 5-hint sudoku codec):
 
-The decoder:
+| Byte, dense | Byte, low-entropy | Meaning |
+|---|---|---|
+| `0x20..0x3F` | `0x10..0x17`, `0x80..0x87` | padding |
+| `0x40..0x7E` | `0vv0cccc` (`b & 0x90 == 0`) | hint: value `v` at cell `c`; dense `0x40 \| v<<4 \| c` |
+| `0x0A` (`'\n'`), `0x7F` | | dense hint `0x7F`: value 3 at cell 15, sent as `'\n'` |
+| any other | any other | error |
 
-- skips padding;
-- treats `'\n'` and `0x7F` as the hint `0x7F`;
-- intersects the grid sets of each group of four hints.
+The decoder skips padding and intersects the grid sets of each group of
+four hints. The result MUST be exactly one grid, and that grid MUST carry a
+byte. Every dense byte is printable ASCII or `'\n'`. The low-entropy bytes
+are those of v1's entropy layout.
 
-The result MUST be exactly one grid, and that grid MUST carry a byte. Any
-other input byte is an error. Every byte on the wire is printable ASCII or
-`'\n'`.
-
-| Byte | Meaning |
-|---|---|
-| `0x20..0x3F` | padding |
-| `0x40..0x7E` | hint: value `(b>>4) & 3` at cell `b & 15` |
-| `0x0A` (`'\n'`), `0x7F` | hint `0x7F`: value 3 at cell 15 |
-| any other | error |
+A low-entropy stream MUST begin with a byte that is not a dense byte: if
+its first hint is one, the encoder puts a padding byte first. A server
+thus tells the layout of a client hello by its first byte, and uses it for
+the server hello and the whole session. A client knows its own.
 
 ## 5-hint sudoku codec
 
@@ -130,8 +130,9 @@ handshake. Its tables come from two streams (see Handshake for the keys):
 - the template stream: `c2s` with label `"tsudoku packed templates"`,
   shared by both directions.
 
-The wire is a sequence of 5-byte groups. A group read as a little-endian
-40-bit integer holds four 10-bit symbols; symbol `k` is bits `10k..10k+9`.
+The wire is a sequence of 5-byte groups of four symbols each. How symbols
+become bytes is the session's layout (see Layouts below), the one its
+client hello is encoded in.
 
 Table derivation:
 
@@ -144,16 +145,22 @@ Table derivation:
 
 An epoch is 16384 consecutive symbols, padding included. Epochs are counted
 from the first symbol of the direction. Within an epoch with template `t`,
-byte `b` is the symbol
-
-    project(Grids[grid[b]], Templates[t])
-
-The other 768 symbol values are padding: the 736 values no grid projects
-to, plus the 32 spare grids. Decoders MUST skip padding.
+byte `b` is grid `grid[b]`, sent as that grid's symbol under `t`. The 32
+spare grids are padding, and in the dense layout so are the 736 symbols no
+grid projects to. Decoders MUST skip padding.
 
 Encoders MUST end every write on a whole group, filling the last group with
 padding. Every write is therefore self-contained on the wire. Encoders
-SHOULD draw padding symbols uniformly from the 768.
+SHOULD draw padding symbols uniformly from those of the layout.
+
+### Layouts
+
+**Dense.** A grid's symbol is its projection,
+
+    project(Grids[g], Templates[t])
+
+and a group, read as a little-endian 40-bit integer, holds four 10-bit
+symbols: symbol `k` is bits `10k..10k+9`.
 
 | Bits of a group | 0..9 | 10..19 | 20..29 | 30..39 |
 |---|---|---|---|---|
@@ -164,6 +171,33 @@ SHOULD draw padding symbols uniformly from the 768.
 | projections of `Grids[grid[b]]`, `b < 256` | 256 | byte `b` |
 | projections of the spare grids `grid[256..287]` | 32 | padding |
 | values no grid projects to | 736 | padding |
+
+**Low-entropy.** A grid's symbol is its rank: the position of its
+projection among the 288 projections under `t`, sorted in increasing order.
+The template being universal, ranks are `0..287`, one per grid. A group's
+symbols `s0..s3`, `s0` sent first, make the number
+
+    v = ((s0 · 288 + s1) · 288 + s2) · 288 + s3,    v < 288⁴ < 93⁵
+
+sent as five base-93 digits, most significant first, digit `d` as the byte
+`A[d]`. The alphabet `A` holds these 93 bytes in increasing order:
+
+- the bytes `b` with `b & 0x90 = 0` (64);
+- `0x10..0x17` and `0x80..0x87` (16);
+- `0x30..0x3C` (13).
+
+They have 3.01 bits set on average and 61 of them are printable ASCII.
+Padding is the 32 spare grids only. A decoder MUST fail on a group with a
+byte outside `A` or with `v ≥ 288⁴`; on a TCP session that is a protocol
+error, which closes it.
+
+| Ranks, under the epoch's template | Count | Meaning |
+|---|---|---|
+| ranks of `Grids[grid[b]]`, `b < 256` | 256 | byte `b` |
+| ranks of the spare grids `grid[256..287]` | 32 | padding |
+
+Both layouts cost 5 bytes per 4 symbols. The layout is the same in both
+directions and for the session's datagrams.
 
 ## Datagram codec
 
@@ -177,10 +211,11 @@ Table derivation:
 2. Template stream, pairs drawn as in the 5-hint sudoku codec: first the base
    template, then for `s = 0..255` the template `sel[s]`.
 
-A datagram is one or more whole groups. Its first symbol is the selector:
-the symbol of byte `s` under the base template, with `s` chosen uniformly
-at random by the sender. Every later symbol is data or padding under
-template `sel[s]`, with symbols defined as in the 5-hint sudoku codec.
+A datagram is one or more whole groups in the session's layout. Its first
+symbol is the selector: the symbol of byte `s` under the base template,
+with `s` chosen uniformly at random by the sender. Every later symbol is
+data or padding under template `sel[s]`, with symbols defined as in the
+5-hint sudoku codec.
 
 | Symbol | Template | Content |
 |---|---|---|
@@ -190,7 +225,8 @@ template `sel[s]`, with symbols defined as in the 5-hint sudoku codec.
 A receiver MUST drop a datagram if any of these holds:
 
 - its length is zero or not a multiple of 5;
-- its selector is not a data symbol under the base epoch.
+- a group is not one of the layout;
+- its selector is not a data symbol under the base template.
 
 The datagram's plaintext is its data bytes in order.
 
@@ -338,18 +374,18 @@ choosing, replaying every byte received so far and relaying the rest both
 ways, so that a probe only ever talks to the fallback.
 
 *Informative.* The reference server fails a handshake at the first byte
-outside the ASCII alphabet (a TLS record at its first byte, an HTTP
-request at its first `'\r'`), when the hello fails to verify, after 1 s
-without a first byte (a client that waits for the server to speak, as
-SMTP or SSH do, hears the fallback's greeting), 3 s without further input,
-30 s in all, or 16 KiB of input. It requires a fallback, so that no server
-answers probes in a way common to all servers. A fallback is `host:port`
-or an `http://` or `https://` URL, which names the same `host:port` (port
-80 or 443 by default); either way the connection is relayed raw, so a
-fallback can be a website, a port forward or the next proxy of a chain.
-A user that is blocked, or has used up their data quota, fails the
-handshake the same way, after it verifies; so does a native UDP hello,
-which gets no reply.
+outside the layout its first byte tells (an HTTP request at its first
+`'\r'`, a TLS record within its first few bytes), when the hello fails to
+verify, after 1 s without a first byte (a client that waits for the server
+to speak, as SMTP or SSH do, hears the fallback's greeting), 3 s without
+further input, 30 s in all, or 16 KiB of input. It requires a fallback, so
+that no server answers probes in a way common to all servers. A fallback
+is `host:port` or an `http://` or `https://` URL, which names the same
+`host:port` (port 80 or 443 by default); either way the connection is
+relayed raw, so a fallback can be a website, a port forward or the next
+proxy of a chain. A user that is blocked, or has used up their data quota,
+fails the handshake the same way, after it verifies; so does a native UDP
+hello, which gets no reply.
 
 The packed streams carry tsumux.
 
@@ -743,14 +779,19 @@ All bytes are hex unless noted.
 
     ASCII "tsudoku ascii up": perm[0x00] = 82, perm[0x41] = 272, perm[0xff] = 42
       one encoding of "hi" (rate 0): "NUirqofX"
+      one low-entropy encoding of "hi" (rate 0): 072a406d400d6a61
     packed, c2s = s2c = key:
       up grid[:8] = 217 238 272 182 274 3 10 48
       epoch template pairs (up, down) = (2, 15), (2, 20), (22, 24)
       up "tsudoku!" at rate 0 = 6c70919cd4ac6198dc36
+      up "tsudoku!" at rate 0, low-entropy = 050b1661412b816f0b60
+      low-entropy alphabet A[0], A[64], A[92] = 00 4b 87
+      low-entropy group of ranks 256, 184, 36, 142 = 6c834c0586
     datagram, c2s = s2c = key:
       up grid[:4] = 34 45 179 68
       base pair = (17, 26), sel pairs [0..2] = (2, 9), (13, 0), (2, 3)
       up 8707e739c9 decodes to "abc"
+      up 243130620c, low-entropy, decodes to "abc"
 
 **Keys**, private key = `0102…20` (32 bytes).
 

@@ -74,6 +74,7 @@
 | `expose` | | 要暴露的服务，`{"名字": "host:port"}`，或要挂载的 URL；见反向代理 |
 | `api` | | 面板 API；见 API |
 | `padding-rate` | `0` | 每个数据单元的填充量，取值 `[0, 1]`，建议不超过 0.2 |
+| `low-entropy` | `false` | 整个会话（含握手）采用低熵布局：字节平均约 3 位为 1，数据面开销同为 1.25x；需要同版本或更新的服务端 |
 | `log` | `info` | `error`、`warn`、`info` 或 `debug` |
 
 ### API
@@ -143,6 +144,7 @@ alice 的客户端，包含全部字段：在 `listen` 上做代理，同时暴�
   "expose": {"/music": "192.168.1.10:4533", "/luci": "http://192.168.1.1/", "ssh": "192.168.1.1:22"},
   "api": {"listen": "127.0.0.1:9090", "secret": "a-long-random-string", "ui": "/usr/local/share/zashboard"},
   "padding-rate": 0.1,
+  "low-entropy": false,
   "log": "info"
 }
 ```
