@@ -2,7 +2,7 @@
 //
 //	tsudoku keygen          print a new key pair and its credential
 //	tsudoku -c FILE         run with the JSON configuration in FILE
-//	tsudoku -link LINK      run the client of a tsudoku:// link
+//	tsudoku -link LINK      run the client of a sudoku:// or tsudoku:// link
 //	tsudoku link -c FILE    print the link of a client configuration
 //
 // See docs/configuration.md for the configuration.
@@ -103,7 +103,7 @@ func main() {
 		os.Args = os.Args[1:]
 	}
 	path := flag.String("c", "config.json", "configuration file")
-	link := flag.String("link", "", "tsudoku:// link of a client to run")
+	link := flag.String("link", "", "sudoku:// or tsudoku:// link of a client to run")
 	flag.Parse()
 	var cfg config
 	var err error
@@ -152,13 +152,14 @@ func decode(b []byte) (config, error) {
 // A link is a client configuration as a URL: the server key and private
 // key as user and password, the server as host, every other field that
 // differs from its default as a query parameter of the same name, a JSON
-// value, or for strings also the bare string:
+// value, or for strings also the bare string. The scheme is sudoku, or
+// tsudoku, which reads the same:
 //
-//	tsudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?padding-rate=0.1&udp=off#name
+//	sudoku://SERVER-KEY:PRIVATE-KEY@example.com:443?padding-rate=0.1&udp=off#name
 func parseLink(s string) (config, error) {
 	u, err := url.Parse(s)
-	if err != nil || u.Scheme != "tsudoku" || u.User == nil {
-		return config{}, errors.New("link: not tsudoku://SERVER-KEY:PRIVATE-KEY@HOST:PORT")
+	if err != nil || u.Scheme != "sudoku" && u.Scheme != "tsudoku" || u.User == nil {
+		return config{}, errors.New("link: not sudoku://SERVER-KEY:PRIVATE-KEY@HOST:PORT")
 	}
 	priv, _ := u.User.Password()
 	m := map[string]json.RawMessage{}
@@ -196,7 +197,7 @@ func (cfg *config) link() (string, error) {
 		}
 		q.Set(k, s)
 	}
-	u := url.URL{Scheme: "tsudoku", User: url.UserPassword(cfg.ServerKey, cfg.PrivateKey), Host: cfg.Server, RawQuery: q.Encode()}
+	u := url.URL{Scheme: "sudoku", User: url.UserPassword(cfg.ServerKey, cfg.PrivateKey), Host: cfg.Server, RawQuery: q.Encode()}
 	return u.String(), nil
 }
 

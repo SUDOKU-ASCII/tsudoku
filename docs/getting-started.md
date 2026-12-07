@@ -120,8 +120,8 @@ A client configuration can be handed out as a link instead, which holds
 the private key, so send it privately:
 
 ```sh
-tsudoku link -c client.json       # prints tsudoku://…
-tsudoku -link 'tsudoku://…'       # runs the client of a link
+tsudoku link -c client.json       # prints sudoku://…
+tsudoku -link 'sudoku://…'        # runs the client of a link
 ```
 
 ## Several users

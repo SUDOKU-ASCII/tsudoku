@@ -326,10 +326,10 @@ HTTP 请求逐个路由，因此一个连接可以访问多个服务：先找最
 客户端配置可以是一个短链接链接：
 
 ```
-tsudoku://SERVER-KEY:PRIVATE-KEY@203.0.113.7:443?mode=global&udp=off#name
+sudoku://SERVER-KEY:PRIVATE-KEY@203.0.113.7:443?mode=global&udp=off#name
 ```
 
-服务端公钥与用户私钥作为用户名与密码，服务端作为 host，其余与默认值不同的字段作为同名查询参数，值为 JSON，字符串也可直接写。`tsudoku link -c client.json` 打印配置的链接，`tsudoku -link 'tsudoku://…'`运行它。
+服务端公钥与用户私钥作为用户名与密码，服务端作为 host，其余与默认值不同的字段作为同名查询参数，值为 JSON，字符串也可直接写。tsudoku:// 与 sudoku:// 等同。`tsudoku link -c client.json` 打印配置的链接，`tsudoku -link 'sudoku://…'` 运行它。
 
 ## HTTP API
 

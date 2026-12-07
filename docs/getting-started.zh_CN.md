@@ -110,8 +110,8 @@ curl -x socks5h://127.0.0.1:1080 https://www.example.com
 客户端配置也可以链接的形式发出。链接含有私钥，须私下发送：
 
 ```sh
-tsudoku link -c client.json       # 打印 tsudoku://…
-tsudoku -link 'tsudoku://…'       # 运行链接对应的客户端
+tsudoku link -c client.json       # 打印 sudoku://…
+tsudoku -link 'sudoku://…'        # 运行链接对应的客户端
 ```
 
 ## 多用户

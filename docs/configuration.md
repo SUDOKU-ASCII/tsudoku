@@ -442,14 +442,15 @@ Its limits:
 A client configuration can also be a short link:
 
 ```
-tsudoku://SERVER-KEY:PRIVATE-KEY@203.0.113.7:443?mode=global&udp=off#name
+sudoku://SERVER-KEY:PRIVATE-KEY@203.0.113.7:443?mode=global&udp=off#name
 ```
 
 The server key and private key are the user and password, the server is
 the host, and every other field that differs from its default is a query
 parameter of the same name, its value JSON or, for strings, the bare
-string. `tsudoku link -c client.json` prints a configuration's link, and
-`tsudoku -link 'tsudoku://…'` runs it.
+string. The scheme tsudoku:// is read the same as sudoku://.
+`tsudoku link -c client.json` prints a configuration's link, and
+`tsudoku -link 'sudoku://…'` runs it.
 
 ## APIs
 
