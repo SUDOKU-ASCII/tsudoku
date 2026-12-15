@@ -132,22 +132,15 @@ that each datagram decodes on its own.
 
 **The handshake is text.** There each hint names its cell: value $v$ in
 cell $c$ is the byte `0x40 | v<<4 | c`, a letter or one of
-``@[\]^_`{|}~``, padding being a space, a digit or other punctuation. As
-the cells may then vary with the grid, four hints suffice, whose values
-occur together in the byte's grid alone. A hello thus reads as a line of
-jumbled text.
+``@[\]^_`{|}~``; padding is a space, a digit or other punctuation, and
+the cells may vary with the grid.
 
-**A session can also be low-entropy.** With the client field
-`low-entropy`, the handshake takes the hint bytes of the original sudoku's
-entropy layout: value $v$ in cell $c$ is the byte `v<<5 | c`, padding
-being `0x10..0x17` or `0x80..0x87`, and the first byte, never one of the
-text ones, tells the server the layout. After it, the symbol of a grid is
-the rank of its projection among the 288 under the template, from 0 to
-287. Four ranks make a number below $288^4 < 93^5$, written as five
-base-93 digits over a fixed alphabet of 93 bytes, those of the entropy
-layout and `0x30..0x3C`: as many bytes as before. Every byte of the
-session then has about 3 bits set, and padding after the handshake is the
-32 spare grids alone.
+**A session can be low-entropy.** With the client field `low-entropy`,
+the handshake takes the hint bytes of v1 sudoku's entropy layout: value
+$v$ in cell $c$ is the byte `v<<5 | c`, padding being `0x10..0x17` or
+`0x80..0x87`. After the handshake, the symbol of a grid is the rank of
+its projection among the 288 under the template, from 0 to 287, and four
+ranks make a number below $288^4 < 93^5$.
 
 ## License
 
