@@ -34,11 +34,11 @@ write() {
 
 # init writes server.json from the environment.
 init() {
-	[ -n "${TSUDOKU_FALLBACK:-}" ] ||
+	[ -n "${TSUDOKU_FALLBACK:-}" ] || [ "${TSUDOKU_UDP:-}" = force ] ||
 		die "TSUDOKU_FALLBACK: required on the first start: where probes go, such as www.example.com:443"
 	aliases=$(echo "${TSUDOKU_USERS:-default}" | tr ',' ' ')
 	for a in $aliases; do valid "$a"; done
-	case ${TSUDOKU_UDP:-on} in on | off) ;; *) die "TSUDOKU_UDP: on or off" ;; esac
+	case ${TSUDOKU_UDP:-on} in on | off | force) ;; *) die "TSUDOKU_UDP: on, off or force" ;; esac
 	case ${TSUDOKU_HTTPHT:-false} in true | false) ;; *) die "TSUDOKU_HTTPHT: true or false" ;; esac
 	echo "${TSUDOKU_PADDING:-0}" | grep -Eq '^[0-9]*\.?[0-9]+$' || die "TSUDOKU_PADDING: a number in [0, 1]"
 	echo "${TSUDOKU_REVERSE:-0}" | grep -Eq '^[0-9]+$' || die "TSUDOKU_REVERSE: a port"
@@ -48,10 +48,11 @@ init() {
 	echo "$2" >"$dir/server.pub"
 	final=$server
 	server=$server.new
-	jq -n --arg listen ":${TSUDOKU_PORT:-443}" --arg key "$1" --arg fallback "$TSUDOKU_FALLBACK" \
+	jq -n --arg listen ":${TSUDOKU_PORT:-443}" --arg key "$1" --arg fallback "${TSUDOKU_FALLBACK:-}" \
 		--arg udp "${TSUDOKU_UDP:-on}" --argjson httpht "${TSUDOKU_HTTPHT:-false}" \
 		--argjson padding "${TSUDOKU_PADDING:-0}" --argjson reverse "${TSUDOKU_REVERSE:-0}" '
-		{listen: $listen, "private-key": $key, users: [], fallback: $fallback, udp: $udp}
+		{listen: $listen, "private-key": $key, users: []}
+		+ if $udp == "force" then {} else {fallback: $fallback} end + {udp: $udp}
 		+ if $httpht then {httpht: {enable: true}} else {} end
 		+ if $padding != 0 then {"padding-rate": $padding} else {} end
 		+ if $reverse != 0 then {reverse: ":\($reverse)"} else {} end' >"$server"
@@ -109,7 +110,7 @@ link() {
 	l=$(jq -n --slurpfile s "$server" --slurpfile c "$dir/clients/$1.json" --arg addr "$addr" \
 		--arg host "${TSUDOKU_HTTPHT_HOST:-}" '
 		$s[0] as $s
-		| if $s.udp == "off" then {udp: "off"} else {} end
+		| if $s.udp == "off" or $s.udp == "force" then {udp: $s.udp} else {} end
 		+ if $s["padding-rate"] then {"padding-rate": $s["padding-rate"]} else {} end
 		+ if $host != "" and $s.httpht.enable then {httpht: {enable: true, host: $host}} else {server: $addr} end
 		+ $c[0]' | tsudoku link -c /dev/stdin)

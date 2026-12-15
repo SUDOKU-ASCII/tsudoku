@@ -41,7 +41,7 @@ type config struct {
 	Listen      string       `json:"listen,omitempty"`
 	PrivateKey  string       `json:"private-key,omitempty"`
 	PaddingRate float64      `json:"padding-rate,omitempty"`
-	UDP         string       `json:"udp"`             // native UDP: off, on, or for a client, force
+	UDP         string       `json:"udp"`             // native UDP: off, on or force
 	HTTPHT      httphtConfig `json:"httpht,omitzero"` // server: also accept httpht; client: connect over it
 	Log         string       `json:"log,omitempty"`   // error, warn, info or debug; absent: info
 	API         apiConfig    `json:"api,omitzero"`    // client: mihomo's API; server: the users, read only
@@ -215,10 +215,18 @@ func run(cfg *config, path string) error {
 	if cfg.ServerKey != "" {
 		return client(cfg)
 	}
-	if cfg.UDP != "on" && cfg.UDP != "off" {
-		return fmt.Errorf(`udp: %q: a server's is "on" or "off"`, cfg.UDP)
+	if cfg.UDP != "off" && cfg.UDP != "on" && cfg.UDP != "force" {
+		return fmt.Errorf(`udp: %q: "off", "on" or "force"`, cfg.UDP)
 	}
-	if cfg.Fallback == "" {
+	force := cfg.UDP == "force" // native UDP alone, no TCP
+	switch {
+	case force && cfg.HTTPHT.Enable:
+		return errors.New(`httpht: it comes over tcp, which a server with udp "force" does not serve`)
+	case force && cfg.Reverse != "":
+		return errors.New(`reverse: exposes come over tcp, which a server with udp "force" does not serve`)
+	case force && cfg.Fallback != "":
+		logs.Warn.Printf(`fallback: unused: a server with udp "force" serves no tcp, and answers no invalid datagram`)
+	case !force && cfg.Fallback == "":
 		return errors.New("fallback: required: the service, host:port or http(s) URL, that probes are relayed to")
 	}
 	us, err := users.New(cfg.Users)
@@ -229,15 +237,26 @@ func run(cfg *config, path string) error {
 	if err != nil {
 		return err
 	}
-	fb, err := proxy.ParseFallback(cfg.Fallback)
-	if err != nil {
-		return err
+	var fb *proxy.Fallback
+	if !force {
+		if fb, err = proxy.ParseFallback(cfg.Fallback); err != nil {
+			return err
+		}
 	}
 	out, err := proxy.ParseOutbound(cfg.Outbound)
 	if err != nil {
 		return err
 	}
-	ln, err := (&net.ListenConfig{KeepAlive: doh.KeepAlive}).Listen(context.Background(), "tcp", cfg.Listen)
+	var ln net.Listener
+	var pc *net.UDPConn
+	if force {
+		var a *net.UDPAddr
+		if a, err = net.ResolveUDPAddr("udp", cfg.Listen); err == nil {
+			pc, err = net.ListenUDP("udp", a)
+		}
+	} else {
+		ln, err = (&net.ListenConfig{KeepAlive: doh.KeepAlive}).Listen(context.Background(), "tcp", cfg.Listen)
+	}
 	if err != nil {
 		return err
 	}
@@ -287,16 +306,17 @@ func run(cfg *config, path string) error {
 		}
 		go func() { fatal(srv.ServeUDP(pc)) }()
 	}
-	over := "tcp"
-	if cfg.UDP == "on" {
-		over += "+udp"
-	}
+	over := map[string]string{"off": "tcp", "on": "tcp+udp", "force": "udp"}[cfg.UDP]
 	if cfg.HTTPHT.Enable {
 		over += "+httpht"
 	}
 	outbound := "direct"
 	if out != nil {
 		outbound = out.String()
+	}
+	if force {
+		logs.Info.Printf("server listening on %s · %s · %d users · no fallback · outbound %s", pc.LocalAddr(), over, len(cfg.Users), outbound)
+		return srv.ServeUDP(pc)
 	}
 	logs.Info.Printf("server listening on %s · %s · %d users · fallback %s · outbound %s", ln.Addr(), over, len(cfg.Users), cfg.Fallback, outbound)
 	return srv.Serve(ln)

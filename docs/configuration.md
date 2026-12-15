@@ -50,8 +50,8 @@ step.
 | `listen` | | TCP and UDP address |
 | `private-key` | | server private key |
 | `users` | | users, see Users |
-| `fallback` | required | the fallback of connections that fail the handshake; see Fallback |
-| `udp` | `on` | `on`: serve a native UDP listener on the same port; `off`: TCP only |
+| `fallback` | required; unused with `udp` `force` | the fallback of connections that fail the handshake; see Fallback |
+| `udp` | `on` | `on`: serve a native UDP listener on the same port; `off`: TCP only; `force`: native UDP only, for clients with `udp` `force`, without `httpht` or `reverse`, and silent to invalid datagrams |
 | `httpht.enable` | `false` | serve httpht on the same port |
 | `reverse` | | the TCP address to listen on for the reverse port, such as `:8080`; see Reverse proxy |
 | `outbound` | `direct` | how targets are reached: `direct`, or `socks5://[user:pass@]host:port`; see Outbound |
@@ -199,7 +199,7 @@ client ──► A ──fallback──► B ──► internet
   only. Users of A, on the same port, leave from A.
 - Native UDP does not pass a fallback: with `udp` `on` the client's UDP
   fails, with `force` everything does. With `off`, UDP goes over the TCP
-  session.
+  session. A server with `udp` `force` has no fallback at all.
 - httpht passes if both A and B have it on: A hands the requests that are
   not its own to B.
 - A probe of A ends at B's fallback.

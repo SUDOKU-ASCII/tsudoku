@@ -34,8 +34,8 @@
 | `listen` | | TCP 与 UDP 地址 |
 | `private-key` | | 服务端私钥 |
 | `users` | | 用户，见用户 |
-| `fallback` | 必填 | 握手失败的连接的回落；见 Fallback |
-| `udp` | `on` | `on`：在同一端口提供原生 UDP 监听；`off`：只有 TCP |
+| `fallback` | 必填；`udp` 为 `force` 时不用 | 握手失败的连接的回落；见 Fallback |
+| `udp` | `on` | `on`：在同一端口提供原生 UDP 监听；`off`：只有 TCP；`force`：只有原生 UDP，仅供 `udp` 为 `force` 的客户端，不能配 `httpht` 与 `reverse`，对无效数据报不作回应 |
 | `httpht.enable` | `false` | 在同一端口提供 httpht |
 | `reverse` | | 反代端口的 TCP 地址监听，如 `:8080`；见反向代理 |
 | `outbound` | `direct` | 如何连接目标：`direct`，或 `socks5://[user:pass@]host:port`；见出站 |
@@ -168,7 +168,7 @@ HTTP 请求逐个交给 fallback，如同反向代理。
 ```
 
 - 客户端的流量从 B 出去，只计入它在 B 上的配额。同一端口上 A 自己的用户从 A 出去。
-- 原生 UDP 过不了 fallback：`udp` 为 `on` 时客户端的 UDP 不通，为 `force` 时全部不通。为 `off` 时 UDP 经 TCP 会话承载。
+- 原生 UDP 过不了 fallback：`udp` 为 `on` 时客户端的 UDP 不通，为 `force` 时全部不通。为 `off` 时 UDP 经 TCP 会话承载。`udp` 为 `force` 的服务端没有 fallback。
 - A 与 B 都开启 httpht 时，httpht 也能通过：A 把不属于自己的请求交给 B。
 - 对 A 的探测，最终看到的是 B 的 fallback。
 

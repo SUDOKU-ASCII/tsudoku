@@ -277,10 +277,10 @@ docker logs tsudoku
 
 | variable | default | |
 |---|---|---|
-| `TSUDOKU_FALLBACK` | required | `fallback` |
+| `TSUDOKU_FALLBACK` | required, unless `TSUDOKU_UDP` is `force` | `fallback` |
 | `TSUDOKU_PORT` | `443` | the port, TCP and UDP |
 | `TSUDOKU_USERS` | `default` | the users' aliases, comma-separated |
-| `TSUDOKU_UDP` | `on` | `udp`: `on` or `off` |
+| `TSUDOKU_UDP` | `on` | `udp`: `on`, `off` or `force` |
 | `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
 | `TSUDOKU_PADDING` | `0` | `padding-rate` |
 | `TSUDOKU_REVERSE` | | `reverse`: a TCP port for the reverse proxy |

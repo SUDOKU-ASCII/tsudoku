@@ -255,10 +255,10 @@ docker logs tsudoku
 
 | 变量 | 默认 | |
 |---|---|---|
-| `TSUDOKU_FALLBACK` | 必填 | `fallback` |
+| `TSUDOKU_FALLBACK` | 必填，`TSUDOKU_UDP` 为 `force` 时除外 | `fallback` |
 | `TSUDOKU_PORT` | `443` | 端口，TCP 与 UDP |
 | `TSUDOKU_USERS` | `default` | 用户别名，逗号分隔 |
-| `TSUDOKU_UDP` | `on` | `udp`：`on` 或 `off` |
+| `TSUDOKU_UDP` | `on` | `udp`：`on`、`off` 或 `force` |
 | `TSUDOKU_HTTPHT` | `false` | `httpht.enable` |
 | `TSUDOKU_PADDING` | `0` | `padding-rate` |
 | `TSUDOKU_REVERSE` | | `reverse`：反向代理的 TCP 端口 |
